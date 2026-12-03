@@ -12,6 +12,7 @@ import {
   PuzzleIcon,
   WrenchIcon,
   FolderIcon,
+  GlobeIcon,
   InfoIcon,
   PaletteIcon,
   PlugIcon,
@@ -28,6 +29,7 @@ import { ProvidersPanel } from "@/components/settings/providers";
 import { PackagesPanel } from "@/components/settings/packages";
 import { SkillsPanel } from "@/components/settings/skills";
 import { ExtensionsPanel } from "@/components/settings/extensions";
+import { BrowserControlPanel } from "@/components/settings/browser";
 import { PersonaPanel } from "@/components/settings/persona";
 import { MemoryPanel, McpPanel, CommandsPanel } from "@/components/settings/memory";
 import { AgentsPanel, ProjectsPanel } from "@/components/settings/agents";
@@ -62,7 +64,8 @@ export type SettingsTab =
   | "extensions"
   | "projects"
   | "about"
-  | "schedules";
+  | "schedules"
+  | "browser";
 
 // Nav mirrors ZCode's Settings: top-level items, then Agent 能力, then 数据与统计.
 // keywords：设置页搜索的匹配词（含俗称），让"缩放"能找到外观、"密钥"找到模型设置。
@@ -84,6 +87,7 @@ const NAV_KEYWORDS: Record<SettingsTab, string[]> = {
   projects: ["项目", "工作区", "目录"],
   about: ["版本", "更新", "升级", "about"],
   schedules: ["定时", "计划任务", "cron", "自动化"],
+  browser: ["浏览器", "browser", "playwright", "chrome", "edge", "前端测试"],
 };
 const NAV: { group?: string; items: { id: SettingsTab; label: string; icon: typeof BoxesIcon }[] }[] = [
   {
@@ -110,6 +114,7 @@ const NAV: { group?: string; items: { id: SettingsTab; label: string; icon: type
     group: "工具与执行",
     items: [
       { id: "tools", label: "工具", icon: HammerIcon },
+      { id: "browser", label: "浏览器", icon: GlobeIcon },
       { id: "shell", label: "终端与外壳", icon: TerminalSquareIcon },
     ],
   },
@@ -651,6 +656,7 @@ export function SettingsDialog({
                 </div>
               ) : null}
               {tab === "tools" ? <SettingsForm cfg={cfg} sections={GROUPS.tools} /> : null}
+              {tab === "browser" ? <BrowserControlPanel /> : null}
               {tab === "shell" ? <SettingsForm cfg={cfg} sections={GROUPS.shell} /> : null}
               {tab === "extensions" ? <ExtensionsPanel cfg={cfg} onApply={apply} /> : null}
               {tab === "persona" ? (

@@ -21,14 +21,17 @@ export function useSessionView(file: string, cwd?: string) {
       setState((s) => reduce(s, rec));
     });
 
-    window.pi
-      .sessionPane(file, cwd)
-      .then((res) => {
+    Promise.all([
+      window.pi.sessionPane(file, cwd),
+      window.pi.turns.list(file).catch(() => []),
+    ])
+      .then(([res, turnChanges]) => {
         if (!alive) return;
         const st = (res.state ?? {}) as Record<string, unknown>;
         setState((s) => ({
           ...s,
           messages: res.messages ?? s.messages,
+          turnChanges,
           isStreaming: Boolean(st.isStreaming),
           sessionName: (st.sessionName as string | undefined) ?? s.sessionName,
           model: (st.model as State["model"]) ?? s.model,

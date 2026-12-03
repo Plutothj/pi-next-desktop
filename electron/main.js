@@ -31,6 +31,8 @@ import { startRemoteTunnel, stopRemoteTunnel } from "./remote-tunnel.js";
 import { createScheduler } from "./schedules.js";
 import { scanSessions } from "./session-files.js";
 import { createSessionPool } from "./session-pool.js";
+import { createTurnTracker } from "./turn-changes.js";
+import { registerTurnChangeHandlers } from "./turn-changes-ipc.js";
 import { registerSessionHandlers } from "./sessions.js";
 import { readSessionView, writeSessionView } from "./session-index.js";
 import { createTaskManager, installTermCli } from "./tasks.js";
@@ -38,6 +40,8 @@ import { installHrSkills } from "./hr-skills.js";
 import { installPlanModeExtension } from "./plan-mode-extension.js";
 import { installTableExtension } from "./table-extension.js";
 import { installTodoExtension } from "./todo-extension.js";
+import { installBrowserExtension } from "./browser-extension.js";
+import { clearBrowserData, readBrowserSettings, saveBrowserSettings } from "./browser-settings.js";
 import { registerUpdater } from "./updater.js";
 import { registerUsageHandlers } from "./usage-ipc.js";
 import { approvePreviewFile, registerWorkspaceHandlers } from "./workspace.js";
@@ -101,6 +105,9 @@ safeHandle("board:abort", (_e, id) => agentBoard.abort(requireString(id, "id")))
 // 切会话只切这个指针，后台会话继续跑（不再被 switch_session 打断）。
 let activeSession = null;
 
+// 每回合文件改动：prompt 前建 git 基线树，agent_settled 出改动清单。
+const turnTracker = createTurnTracker({ send });
+
 const pool = createSessionPool({
   send(rec) {
     if (rec.type === "extension_ui_request") {
@@ -135,6 +142,7 @@ const pool = createSessionPool({
     return { runtime, argv };
   },
   activeKey: () => activeSession,
+  onEvent: (file, cwd, rec) => turnTracker.handleEvent(file, cwd, rec),
 });
 
 // ---------------------------------------------------------------- pi lifecycle
@@ -870,7 +878,16 @@ safeHandle("pi:send", async (_e, payload = {}) => {
   // 不传则维持旧行为：发给当前活动会话。
   const { sessionFile, ...body } = payload ?? {};
   const target = typeof sessionFile === "string" && sessionFile ? sessionFile : activeSession;
-  const res = await pool.command(target, body);
+  // 用户回合的第一条 prompt：先等基线快照落地，保证工具执行的写操作都在基线之后
+  const startTurn = body?.type === "prompt" && !turnTracker.hasActive(target);
+  if (startTurn) await turnTracker.begin(target, pool.cwdOf(target));
+  let res;
+  try {
+    res = await pool.command(target, body);
+  } catch (err) {
+    if (startTurn) turnTracker.cancel(target);
+    throw err;
+  }
   // 消息视图写穿到 SQLite：重启后打开会话先显示缓存，不必等 pi 重新解析 JSONL
   if (body?.type === "get_messages" && Array.isArray(res?.data?.messages)) {
     setImmediate(() => writeSessionView(target, res.data.messages));
@@ -917,6 +934,43 @@ safeHandle("pi:reveal", (_e, target) => {
   return shell.openPath(target);
 });
 
+// 聊天正文里的 URL token：只允许 http(s)，交给系统浏览器
+safeHandle("pi:openExternal", (_e, { url } = {}) => {
+  openExternal(requireString(url, "url"));
+  return { ok: true };
+});
+
+// 聊天正文里的本地路径 token：目录 → 文件管理器；可预览文件 → 右侧文件面板；
+// 其它文件 → 系统默认程序。绝对路径来自模型输出，用户点击即视为授权预览。
+safeHandle("pi:openLocalPath", (_e, { path: raw } = {}) => {
+  const input = requireString(raw, "path");
+  const abs = path.resolve(input.replace(/^~(?=$|[\/])/, os.homedir()));
+  let stat = null;
+  try {
+    stat = fs.statSync(abs);
+  } catch {
+    return { ok: false, error: "路径不存在" };
+  }
+  if (stat.isDirectory()) {
+    void shell.openPath(abs);
+    return { ok: true, kind: "dir" };
+  }
+  const ext = path.extname(abs).slice(1).toLowerCase();
+  const previewable = new Set([
+    "md", "mdx", "txt", "log", "json", "jsonc", "js", "jsx", "mjs", "cjs", "ts", "tsx",
+    "css", "scss", "html", "xml", "svg", "yml", "yaml", "toml", "py", "go", "rs", "java",
+    "c", "cpp", "h", "cs", "php", "rb", "swift", "kt", "sh", "sql", "csv", "tsv",
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "pdf", "docx", "xlsx", "xls",
+  ]);
+  if (previewable.has(ext)) {
+    approvePreviewFile(abs);
+    send({ type: "preview_file", path: abs, name: path.basename(abs) });
+    return { ok: true, kind: "file" };
+  }
+  void shell.openPath(abs);
+  return { ok: true, kind: "external" };
+});
+
 safeHandle("pi:uiRespond", (_e, { id, value, cancelled, confirmed } = {}) => {
   const entry = pendingDialogs.get(id);
   if (!entry) return { ok: false, error: "请求已失效" };
@@ -928,6 +982,9 @@ safeHandle("pi:uiRespond", (_e, { id, value, cancelled, confirmed } = {}) => {
   // 回答发给对话框所属的会话（可能是重放出来的后台会话），不是当前活动会话。
   // 会话文件是 pi 后来分配的，键理论上不会变；万一槽已不在就退回活动会话。
   const owner = entry.sessionFile ?? activeSession;
+  // 回答后清掉会话槽里的暂存：否则切走再切回会把已确认的对话框重放一遍
+  pool.clearDialog(owner, id);
+  if (owner !== activeSession) pool.clearDialog(activeSession, id);
   if (!pool.write(owner, payload) && owner !== activeSession) pool.write(activeSession, payload);
   return { ok: true };
 });
@@ -979,6 +1036,12 @@ registerSessionHandlers({ pi, dialog, shell });
 registerProjectHandlers({ userDataDir: APP_HOME, scanSessions });
 registerGitHandlers();
 registerWorkspaceHandlers();
+// 浏览器控制设置：Playwright 扩展每次调用前读同一个文件，改完立即生效
+safeHandle("browser:settings", () => readBrowserSettings(AGENT_DIR));
+safeHandle("browser:saveSettings", (_e, patch = {}) =>
+  saveBrowserSettings(AGENT_DIR, requireObject(patch, "patch")),
+);
+safeHandle("browser:clearData", () => clearBrowserData(AGENT_DIR));
 registerConfigHandlers({ send });
 registerUpdater({ safeHandle, send });
 registerUsageHandlers();
@@ -1035,6 +1098,10 @@ if (process.env.PI_USER_DATA) {
 } else if (!app.isPackaged) {
   app.setPath("userData", path.join(app.getPath("appData"), "pi-desktop-dev"));
 }
+// Chrome/Electron 硬件加速默认开启；只有用户显式关闭才 disable（必须在 ready 前）。
+// 关闭可规避部分显卡/驱动导致的白屏、闪烁、渲染异常，代价是滚动/动画更吃 CPU。
+if (readUiPrefs().hardwareAcceleration === false) app.disableHardwareAcceleration();
+
 // 单实例（按 userData 目录隔离：dev 与打包版互不冲突）。二次启动时唤起已有
 // 窗口，避免跑出第二个 pi 子进程、抢同一个任务桥管道。
 if (!app.requestSingleInstanceLock()) {
@@ -1048,6 +1115,8 @@ if (!app.requestSingleInstanceLock()) {
     }
   });
 }
+
+registerTurnChangeHandlers({ send });
 
 app.whenReady().then(() => {
   // Windows/Linux 默认带 File/Edit/View 菜单栏，与自绘标题栏冲突；macOS 的
@@ -1081,6 +1150,11 @@ app.whenReady().then(() => {
   installPiMobileExtension(AGENT_DIR, path.join(import.meta.dirname, ".."));
   // 表格工具扩展：让模型能读写带公式的 xlsx（SheetJS 随应用分发给扩展目录）
   installTableExtension(AGENT_DIR, path.join(import.meta.dirname, "..", "node_modules", "xlsx"));
+  // 浏览器控制：Playwright（系统 Chrome/Edge）随应用分发给扩展目录
+  installBrowserExtension(
+    AGENT_DIR,
+    path.join(import.meta.dirname, "..", "node_modules", "playwright-core"),
+  );
   // HR 文案技能包（员工沟通 / 会议纪要 / 活动方案），随应用分发
   installHrSkills(AGENT_DIR);
   scheduler.start();

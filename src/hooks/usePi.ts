@@ -10,6 +10,7 @@ import type {
   RpcEvent,
   SessionInfo,
   ToolExec,
+  TurnChange,
   UiDialogRequest,
 } from "@/lib/pi";
 
@@ -55,6 +56,8 @@ export type State = {
   autoCompact: boolean;
   /** 正在打开一个本次运行还没碰过的会话：先出骨架，等 pi 进程热好再填内容. */
   loadingSession: boolean;
+  /** 当前会话每个用户回合的文件改动（来自主进程 git 基线快照）. */
+  turnChanges: TurnChange[];
 };
 
 export const initialState: State = {
@@ -77,6 +80,7 @@ export const initialState: State = {
   autoCompact: true,
   runningSessions: {},
   loadingSession: false,
+  turnChanges: [],
 };
 
 // Deltas arrive only for the block being written, so patch by contentIndex.
@@ -218,6 +222,12 @@ export function reduce(state: State, rec: RpcEvent): State {
         notice: { message, notifyType: rec.notifyType, at: Date.now() },
       };
     }
+    case "turn_changes": {
+      const record = rec.record;
+      if (!record) return state;
+      const rest = state.turnChanges.filter((entry) => entry.id !== record.id);
+      return { ...state, turnChanges: [...rest, record] };
+    }
     case "child_exit":
       return {
         ...withRunning(state, state.sessionFile, false),
@@ -301,9 +311,14 @@ export function usePi() {
       try {
         const res = await window.pi.start(cwd);
         const st = res.state ?? {};
-        const commands = (await window.pi
-          .send({ type: "get_commands" })
-          .catch(() => null)) as { commands?: CommandInfo[] } | null;
+        const [commands, turnChanges] = await Promise.all([
+          window.pi.send({ type: "get_commands" }).catch(() => null) as Promise<{
+            commands?: CommandInfo[];
+          } | null>,
+          typeof st.sessionFile === "string"
+            ? window.pi.turns.list(st.sessionFile).catch(() => [])
+            : Promise.resolve([]),
+        ]);
         setState((s) => ({
           ...s,
           status: "ready",
@@ -320,6 +335,7 @@ export function usePi() {
           sessionFile: st.sessionFile as string | undefined,
           loadingSession: false,
           commands: commands?.commands ?? [],
+          turnChanges,
           autoCompact: Boolean((st.autoCompactionEnabled as boolean) ?? true),
           // 扩展 UI 按会话替换，避免上一个会话的 todo/status 残留
           widgets: res.ui?.widgets ?? {},
@@ -465,6 +481,24 @@ export function usePi() {
     [],
   );
 
+  // 撤销某回合的文件改动：主进程按基线树恢复/删除，返回更新后的记录。
+  const undoTurnChange = useCallback(async (record: TurnChange) => {
+    const res = (await window.pi.turns
+      .undo(record.sessionFile, record.id)
+      .catch((err: Error) => ({ ok: false, error: err.message }))) as {
+      ok: boolean;
+      record?: TurnChange;
+      error?: string;
+    };
+    if (res?.ok && res.record) {
+      setState((s) => ({
+        ...s,
+        turnChanges: s.turnChanges.map((entry) => (entry.id === record.id ? res.record! : entry)),
+      }));
+    }
+    return res;
+  }, []);
+
   const buildPromptPayload = useCallback(
     async (text: string, images?: FileUIPart[], behavior?: "steer" | "followUp") => {
       const payload: Record<string, unknown> = { type: "prompt", message: text };
@@ -580,6 +614,11 @@ export function usePi() {
       (state_.thinkingLevel as string | undefined) ?? stateRef.current?.thinkingLevel,
     );
     if (applied) setState((s) => ({ ...s, thinkingLevel: applied }));
+    const currentFile = (state_.sessionFile as string | undefined) ?? stateRef.current?.sessionFile;
+    if (currentFile) {
+      const turnChanges = await window.pi.turns.list(currentFile).catch(() => []);
+      setState((s) => ({ ...s, turnChanges }));
+    }
     refreshSessions();
     return messages as PiMessage[];
   }, [send, refreshSessions, applyThinkingPref]);
@@ -793,6 +832,7 @@ export function usePi() {
         messages: PiMessage[];
         state: Record<string, unknown>;
         ui?: { widgets: State["widgets"]; statuses: State["statuses"] };
+        turnChanges?: TurnChange[];
       }
     >(),
   );
@@ -803,10 +843,15 @@ export function usePi() {
       const cached = viewCache.current.get(file);
       // 本次运行没打开过时，先拿 SQLite 里的尾部消息缓存（重启后的秒开）
       let seed = cached?.messages ?? null;
+      let savedTurns: TurnChange[] | null = cached?.turnChanges ?? null;
       if (!seed) {
-        const saved = await window.pi.sessionView(file).catch(() => null);
+        const [saved, turns] = await Promise.all([
+          window.pi.sessionView(file).catch(() => null),
+          window.pi.turns.list(file).catch(() => []),
+        ]);
         if (seq !== openSeq.current) return;
         if (saved?.messages?.length) seed = saved.messages;
+        savedTurns = turns;
       }
       let skeletonTimer: ReturnType<typeof setTimeout> | null = null;
       if (cached) {
@@ -826,6 +871,7 @@ export function usePi() {
           statuses: cached.ui?.statuses ?? {},
           dialog: null,
           loadingSession: false,
+          turnChanges: cached.turnChanges ?? [],
           runningSessions: { ...s.runningSessions, [file]: Boolean(cached.state.isStreaming) },
           ...(cwd ? { cwd } : {}),
         }));
@@ -844,6 +890,7 @@ export function usePi() {
           statuses: {},
           dialog: null,
           loadingSession: false,
+          turnChanges: savedTurns ?? [],
           ...(cwd ? { cwd } : {}),
         }));
       } else {
@@ -862,6 +909,7 @@ export function usePi() {
           statuses: {},
           dialog: null,
           loadingSession: false,
+          turnChanges: savedTurns ?? [],
           ...(cwd ? { cwd } : {}),
         }));
         skeletonTimer = setTimeout(() => {
@@ -921,6 +969,8 @@ export function usePi() {
       if (seq !== openSeq.current) return;
       const messages = ((msgs as any)?.messages ?? seed ?? []) as PiMessage[];
       const ui = "ui" in switched ? switched.ui : undefined;
+      const turnChanges = cached ? (savedTurns ?? []) : await window.pi.turns.list(file).catch(() => []);
+      if (seq !== openSeq.current) return;
       setState((s) => ({
         ...s,
         messages,
@@ -938,6 +988,7 @@ export function usePi() {
         // 切到这个会话时它还在等回答的阻塞对话框（后台 pi 一直挂着）
         dialog: switched?.dialog ?? null,
         loadingSession: false,
+        turnChanges,
         runningSessions: { ...s.runningSessions, [file]: Boolean(state_.isStreaming) },
         // Session files record their own cwd; cross-project switches follow it.
         ...(cwd ? { cwd } : {}),
@@ -959,6 +1010,7 @@ export function usePi() {
         isStreaming: state.isStreaming,
       },
       ui: { widgets: state.widgets, statuses: state.statuses },
+      turnChanges: state.turnChanges,
     });
   }, [
     state.sessionFile,
@@ -969,6 +1021,7 @@ export function usePi() {
     state.isStreaming,
     state.widgets,
     state.statuses,
+    state.turnChanges,
   ]);
 
   return {
@@ -982,6 +1035,7 @@ export function usePi() {
     clearError,
     clearNotice,
     respondDialog,
+    undoTurnChange,
     setModel,
     switchModel,
     switchModelFor,

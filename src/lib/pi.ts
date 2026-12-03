@@ -60,6 +60,42 @@ export type ToolExec = {
 
 export type QueueState = { steering: string[]; followUp: string[] };
 
+export type TurnFileChange = {
+  path: string;
+  additions: number;
+  deletions: number;
+  binary?: boolean;
+};
+
+export type BrowserSettings = {
+  enabled: boolean;
+  channel: "chrome" | "msedge" | "auto";
+  headless: boolean;
+  ignoreHttps: boolean;
+  profileDir: string;
+};
+
+export type TurnChange = {
+  id: string;
+  sessionFile: string;
+  /** 仓库根目录（review/open 拼接绝对路径用） */
+  root: string;
+  /** 回合开始时的 git 树 SHA，撤销/审查的基线 */
+  baseline: string;
+  /** 回合结束时的 git 树 SHA（审查用，避免把回合后的手动修改算进来） */
+  afterTree?: string | null;
+  files: TurnFileChange[];
+  additions: number;
+  deletions: number;
+  /** 卡片挂在哪条 assistant 消息之后（毫秒时间戳）；缺失时用 userTimestamp 兜底 */
+  afterTimestamp?: number;
+  userTimestamp?: number;
+  createdAt: number;
+  undone: boolean;
+  undoneAt?: number;
+  truncated?: boolean;
+};
+
 export type RpcEvent = {
   type: string;
   id?: string;
@@ -105,6 +141,9 @@ export type RpcEvent = {
   notifyType?: string;
   aborted?: boolean;
   reason?: string;
+  record?: TurnChange;
+  path?: string;
+  name?: string;
 };
 
 export type SessionInfo = {
@@ -409,6 +448,8 @@ export type PiBridge = {
   send: (payload: Record<string, unknown>) => Promise<unknown>;
   pickFolder: () => Promise<string | null>;
   reveal: (target: string) => Promise<void>;
+  openExternal: (url: string) => Promise<{ ok: boolean }>;
+  openLocalPath: (path: string) => Promise<{ ok: boolean; kind?: string; error?: string }>;
   getThinkingPrefs: () => Promise<Record<string, string>>;
   setThinkingPref: (payload: { provider: string; modelId: string; level: string }) => Promise<{ ok: boolean }>;
   showWindow: () => Promise<{ ok: boolean }>;
@@ -456,6 +497,21 @@ export type PiBridge = {
     }>;
   /** 持久化的尾部消息缓存（重启后 pi 还没热起来时先用它渲染） */
   sessionView: (path: string) => Promise<{ messages: PiMessage[] } | null>;
+  browser: {
+    settings: () => Promise<BrowserSettings>;
+    saveSettings: (patch: Partial<BrowserSettings>) => Promise<BrowserSettings>;
+    clearData: () => Promise<{ ok: boolean; error?: string }>;
+  };
+  turns: {
+    list: (sessionFile: string) => Promise<TurnChange[]>;
+    diff: (
+      sessionFile: string,
+      id: string,
+      path: string,
+    ) => Promise<{ ok: boolean; oldText?: string; newText?: string; error?: string }>;
+    undo: (sessionFile: string, id: string) => Promise<{ ok: boolean; record?: TurnChange; error?: string }>;
+    debug: (record: TurnChange) => Promise<{ ok: boolean }>;
+  };
   /** 后台预热一个会话进程（侧栏悬停触发；已在跑则 no-op） */
   warmSession: (sessionFile: string, cwd?: string) => Promise<{ ok: boolean; running?: boolean }>;
   deleteSession: (filePath: string) => Promise<{ ok: boolean; switched?: boolean; error?: string }>;
@@ -517,6 +573,7 @@ export type PiBridge = {
   listAttachments: (cwd: string) => Promise<
     { ts: number; files: { name: string; path: string; kind: string }[] }[]
   >;
+  readImage: (cwd: string, file: string, abs?: string) => Promise<{ ok: boolean; dataUrl?: string; error?: string }>;
   readTable: (
     cwd: string,
     file: string,

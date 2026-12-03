@@ -259,6 +259,8 @@ reject（调用方 `.catch` 语义不变）。启动期预期错误（`pi 未运
 | `pi:deleteSession` | `{path}` | `{ok, switched?, error?}`；活跃会话先 `new_session` 再删文件 |
 | `pi:forkSessionAt` | `{entryId}` | `{ok, sessionFile?, error?}`；写入新 JSONL 后 `switch_session` |
 | `pi:exportHtml` | – | `{ok, path?, error?}`；系统保存框 + `export_html` |
+| `turns:list` / `turns:diff` / `turns:undo` | 会话/回合/文件 | 回合改动列表 / 审查 diff / 按基线撤销 |
+| `browser:settings` / `browser:saveSettings` / `browser:clearData` | – / patch / – | 浏览器控制设置 / 清除 Playwright profile |
 
 ### 5.3 项目 / git / 工作区
 
@@ -605,6 +607,77 @@ error 回给模型并**保持计划模式**，空意见则结束本回合。
 - **多进程**：每会话一个 pi 进程时，任意一个进程 `/remote` 起 hub，其余进程会自动挂上去
   （实测新会话 4 秒内 status 变成 `/remote`）。
 
+
+### 7.11.3 回合文件改动卡片（v0.5.0）
+
+- **基线**：用户回合的第一条 `prompt` 到达主进程时，`turn-changes.js` 用临时
+  `GIT_INDEX_FILE`（从真实 index 复制，保留 stat cache）跑 `git add -A` + `write-tree`，
+  得到**整个工作区（含未跟踪文件、不含 .gitignore）**的树。它只读工作区，不改
+  index/工作区。`pi:send` 会 await 基线落地再发 prompt，保证早于任何工具写文件。
+- **结束**：`agent_settled`（或 child_exit）时再打一个"回合结束树"，用
+  `git diff --numstat <baseline> <after>` 得到本轮每个文件的新增/删除行。**不能**
+  直接 `git diff <baseline>` 对未跟踪文件——Git 会按 index 判成删除，看不到
+  工作区内容（实测坑）。无改动不生成记录。
+- **挂载**：记录存 `<APP_HOME>/turn-changes.json`（每会话最多 40 条，带
+  baseline/afterTree SHA），渲染层按 `afterTimestamp`（最后一条 assistant 消息）
+  把卡片插到对应 TurnRow 后；时间戳缺失时用 `userTimestamp` 兜底，再不行挂末尾。
+- **撤销/审查**：`turns:undo` 按 baseline 树逐文件 `git show` 写回/删除新文件；
+  `turns:diff` 用 baseline→afterTree 两个树做旧/新文本，回合后再手改文件也不会
+  污染"本轮 diff"。撤销是危险操作，卡片里走 `useConfirm()`。
+- **限制**：只支持 git 仓库；二进制/超大文件不提供审查；撤销会覆盖回合后的手动修改。
+
+### 7.11.4 浏览器控制（Playwright，v0.5.0）
+
+- **不自研 CDP**：优先用开源 Playwright（`playwright-core`）驱动**系统 Chrome/Edge**。
+  `browser-extension.js` 把扩展写到 `<AGENT_DIR>/extensions/browser-control.ts`，并把
+  `playwright-core` 按版本复制到 `extensions/node_modules/`；不下载 Chromium。
+- **工具**：`browser_navigate` / `browser_snapshot` / `browser_click` / `browser_type` /
+  `browser_select` / `browser_press` / `browser_scroll` / `browser_history` /
+  `browser_screenshot` / `browser_close`。snapshot 给每个可见交互元素打
+  `data-pi-ref`，模型必须用返回的 selector；截图以 image content 回给模型。
+- **持久化**：Playwright `launchPersistentContext` 用 `<APP_HOME>/browser-profile`
+  （登录态/本地存储跨会话保留）。设置在 `<AGENT_DIR>/browser-control.json`
+  （enabled/channel/headless/ignoreHttps/profileDir），扩展每次调用前读取，改完
+  立即生效；`设置 → 浏览器` 面板可切换/清数据。
+- **前端动线**：先用 `pi-bg "npm run dev"` 起服务，再 `browser_navigate` 到
+  localhost；snapshot → click/type → screenshot 验证。
+- **测试**：`tests/browser-extension.test.mjs` 用 jiti 加载安装后的扩展，Playwright
+  无头 Chrome 跑导航/输入/点击/截图；CI 无 Chrome 时自动跳过。
+- 注意：这是**外部浏览器窗口**，不是右侧内置 `<webview>` 面板；后者仍供手动预览。
+
+### 7.11.5 正文链接 token 与文件预览（v0.5.0）
+
+- **rehype linkify**（`src/lib/linkify.ts`）：在 markdown AST 的文本节点上识别
+  `https?://` 与本地绝对路径（Windows 盘符/UNC/`~/`/POSIX），跳过 `code`/`pre`/`a`，
+  生成 `<a href="pi-local://<encodeURIComponent(path)>">`。必须放在 Streamdown 的
+  `defaultRehypePlugins` **之后**（sanitize 之后再生成属性），`components.a` 用
+  `LocalLink` 渲染成 token。
+- **点击行为**：URL → `pi:openExternal`（只允许 http(s)）；本地目录 → 文件管理器
+  （`shell.openPath`）；可预览文件 → 主进程 `approvePreviewFile` + `preview_file`
+  事件，App 切到右侧文件面板。路径来自模型输出，用户点击即视为授权预览。
+- **右侧预览扩展**：`files:readImage` 返回 data URL（png/jpg/gif/webp/bmp/svg，
+  ≤25MB）给 `<img>`；`.md/.mdx` 用 `MessageResponse` 渲染（不再当纯文本）；其它
+  文本继续用 shiki CodeBlock。预览事件 seq 用 `Date.now()+Math.random()`，避免
+  同一毫秒内连续打开两张图被 `===` 去重。
+- **限制**：只 linkify 绝对路径（相对路径含义不明确）；路径含空格时只识别空格前
+  的一段；不自动打开二进制/压缩包，交系统默认程序。
+
+### 7.11.5 正文链接 token 与文件预览（v0.5.0）
+
+- **rehype linkify**（`src/lib/linkify.ts`）：在 markdown AST 的文本节点上识别
+  `https?://` 与本地绝对路径（Windows 盘符/UNC/`~/`/POSIX），跳过 `code`/`pre`/`a`，
+  生成 `<a href="pi-local://<encodeURIComponent(path)>">`。必须放在 Streamdown 的
+  `defaultRehypePlugins` **之后**（sanitize 之后再生成属性），`components.a` 用
+  `LocalLink` 渲染成 token。
+- **点击行为**：URL → `pi:openExternal`（只允许 http(s)）；本地目录 → 文件管理器
+  （`shell.openPath`）；可预览文件 → 主进程 `approvePreviewFile` + `preview_file`
+  事件，App 切到右侧文件面板。路径来自模型输出，用户点击即视为授权预览。
+- **右侧预览扩展**：`files:readImage` 返回 data URL（png/jpg/gif/webp/bmp/svg，
+  ≤25MB）给 `<img>`；`.md/.mdx` 用 `MessageResponse` 渲染（不再当纯文本）；其它
+  文本继续用 shiki CodeBlock。预览事件 seq 用 `Date.now()+Math.random()`，避免
+  同一毫秒内连续打开两张图被 `===` 去重。
+- **限制**：只 linkify 绝对路径（相对路径含义不明确）；路径含空格时只识别空格前
+  的一段；不自动打开二进制/压缩包，交系统默认程序。
 
 ### 7.12 应用内更新
 

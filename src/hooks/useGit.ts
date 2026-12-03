@@ -31,5 +31,12 @@ export function useGit(cwd: string, streaming: boolean) {
     return () => window.removeEventListener("focus", onFocus);
   }, [refresh]);
 
+  // 回合改动卡片撤销后立刻刷新改动面板（避免还显示旧的 dirty 列表）
+  useEffect(() => {
+    const onRefresh = () => refresh();
+    window.addEventListener("pi:git-refresh", onRefresh);
+    return () => window.removeEventListener("pi:git-refresh", onRefresh);
+  }, [refresh]);
+
   return { git, refresh };
 }

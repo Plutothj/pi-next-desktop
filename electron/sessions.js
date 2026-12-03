@@ -8,6 +8,7 @@ import { safeHandle } from "./ipc.js";
 import { logLine } from "./logs.js";
 import { buildForkLines, sessionsRoot } from "./session-files.js";
 import { scanSessionsIndexed, searchSessionsIndexed } from "./session-index.js";
+import { forgetTurnChanges } from "./turn-changes.js";
 
 export function registerSessionHandlers({ pi, dialog, shell }) {
   // SQLite 元数据索引：只 stat 文件，没变的行直接查表（冷扫描不再重读 JSONL）
@@ -79,6 +80,7 @@ export function registerSessionHandlers({ pi, dialog, shell }) {
         switched = true;
       }
       fs.unlinkSync(file);
+      forgetTurnChanges(file);
       return { ok: true, switched };
     } catch (err) {
       return { ok: false, error: err.message };

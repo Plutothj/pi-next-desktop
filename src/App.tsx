@@ -99,6 +99,7 @@ function Shell() {
     clearError,
     clearNotice,
     respondDialog,
+    undoTurnChange,
     setModel,
     switchModel,
     switchModelFor,
@@ -298,6 +299,19 @@ function Shell() {
 
   // 聊天附件 chip 点开预览：{abs,name,seq} 传给文件面板
   const [previewFile, setPreviewFile] = useState<{ abs: string; name: string; seq: number } | null>(null);
+  // 聊天里的本地路径 token：主进程已授权路径，这里只负责切到文件面板并预览
+  useEffect(() => {
+    return window.pi.onEvent((rec) => {
+      if (rec.type !== "preview_file" || typeof rec.path !== "string") return;
+      setPanel("files");
+      setPreviewFile({
+        abs: rec.path,
+        name: rec.name ?? rec.path.split(/[\/]/).pop() ?? rec.path,
+        seq: Date.now() + Math.random(),
+      });
+    });
+  }, []);
+
   const { tasks, run: runTask, kill: killTask, remove: removeTask, hosts } = useTasks();
   useNotifications(state.runningSessions, state.sessions, tasks);
   const { git, refresh: refreshGit } = useGit(state.cwd, state.isStreaming);
@@ -808,7 +822,7 @@ function Shell() {
 
         <div className="flex min-h-0 flex-1">
           <div className="flex min-w-0 flex-1 flex-col">
-        <Chat onFork={handleFork} state={state} />
+        <Chat onFork={handleFork} onUndoChange={undoTurnChange} state={state} />
 
         <div className="mx-auto w-full max-w-3xl px-6 pb-4 lg:max-w-4xl xl:max-w-5xl 2xl:max-w-6xl min-[1800px]:max-w-7xl">
           {git?.isRepo || statusChips.length > 0 || chainHere ? (

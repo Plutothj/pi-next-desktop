@@ -313,6 +313,41 @@ async function main() {
     await waitForExpr(`Boolean([...document.querySelectorAll('nav button')].find(b => b.textContent.trim() === '外观'))`, 15_000, "settings nav");
     await evaluate(`[...document.querySelectorAll('nav button')].find(b => b.textContent.trim() === '外观').click()`);
     await waitForExpr(`document.body.textContent.includes('界面缩放')`, 15_000, "zoom section");
+    // 硬件加速默认开启（Electron 默认）；开关落盘到 ui.json
+    const hw = await evaluate(
+      `Boolean(document.querySelector('[aria-label="Chrome 硬件加速"]'))`,
+    );
+    if (!hw) throw new Error("缺少 Chrome 硬件加速开关");
+    await evaluate(`document.querySelector('[aria-label="Chrome 硬件加速"]').click()`);
+    await sleep(250);
+    const pref = await evaluate(`window.pi.getPref("hardwareAcceleration")`);
+    if (pref.value !== false) throw new Error("硬件加速关闭没有落盘");
+    await evaluate(`document.querySelector('[aria-label="Chrome 硬件加速"]').click()`);
+    await sleep(250);
+  });
+
+  // 4b. 浏览器控制设置（Playwright + 系统 Chrome/Edge）
+  await check("设置·浏览器控制（Playwright）", async () => {
+    await evaluate(
+      `[...document.querySelectorAll('nav button')].find(b => b.textContent.trim() === '浏览器').click()`,
+    );
+    await waitForExpr(`document.body.textContent.includes('允许 AI 控制浏览器')`, 15_000, "browser settings");
+    const initial = await evaluate(`window.pi.browser.settings()`);
+    if (!initial || typeof initial.profileDir !== "string") {
+      throw new Error(`浏览器设置异常: ${JSON.stringify(initial)}`);
+    }
+    // 切换开关 → 落盘到 browser-control.json，再读回
+    await evaluate(`document.querySelector('[data-slot="switch"]').click()`);
+    await sleep(300);
+    const off = await evaluate(`window.pi.browser.settings()`);
+    if (off.enabled !== false) throw new Error("关闭浏览器控制没有落盘");
+    await evaluate(`document.querySelector('[data-slot="switch"]').click()`);
+    await sleep(300);
+    const on = await evaluate(`window.pi.browser.settings()`);
+    if (on.enabled !== true) throw new Error("重新开启浏览器控制没有落盘");
+    if (!(await evaluate(`document.body.textContent.includes("清除全部数据")`))) {
+      throw new Error("缺少清除浏览器数据入口");
+    }
   });
 
   // 5. 设置搜索：输入「更新」应过滤出版本页并可进入
@@ -573,6 +608,20 @@ async function main() {
   await check("长会话虚拟化（只挂可视区）", async () => {
     const work = path.join(agentDir, "..", `pi-e2e-virt-${process.pid}`);
     fs.mkdirSync(work, { recursive: true });
+    // 聊天正文里的本地路径/URL token 测试文件
+    fs.writeFileSync(path.join(work, "note.md"), `# Hello Preview
+
+markdown 预览
+`);
+    fs.writeFileSync(path.join(work, "plain.txt"), `plain text
+`);
+    fs.writeFileSync(
+      path.join(work, "pic.png"),
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=",
+        "base64",
+      ),
+    );
     const dir = path.join(agentDir, "sessions", `e2e-virt-${process.pid}`);
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, "session.jsonl");
@@ -600,7 +649,10 @@ async function main() {
 const answer: number = 42; // 高亮测试
 \`\`\`
 ` +
-                  "较长的说明文字。".repeat(40),
+                  "较长的说明文字。".repeat(40) +
+                  `
+文件：${work}/note.md ${work}/pic.png
+链接：https://example.com`,
           }],
           timestamp: ts,
         };
@@ -648,6 +700,95 @@ const answer: number = 42; // 高亮测试
     }
   });
 
+  // 17b2. 正文链接 token：URL 开浏览器；本地文件点击后在右侧预览（md/图片）
+  await check("正文链接 token（URL/本地文件预览）", async () => {
+    const work = await evaluate(`window.__pi.cwd`);
+    await waitForExpr(
+      `document.querySelectorAll('[data-pi-local]').length > 0`,
+      15_000,
+      "local path tokens",
+    );
+    const urlOk = await evaluate(
+      `Boolean(document.querySelector('a[href^="https://example.com"]'))`,
+    );
+    if (!urlOk) throw new Error("URL 没有渲染成链接");
+    const clicked = await evaluate(
+      `(() => {
+        const token = [...document.querySelectorAll('[data-pi-local]')].find((b) => b.title.endsWith('note.md'));
+        if (!token) return false;
+        token.click();
+        return true;
+      })()`,
+    );
+    if (!clicked) throw new Error("找不到 note.md 的本地路径 token");
+    await waitForExpr(
+      `document.body.textContent.includes('Hello Preview')`,
+      15_000,
+      "markdown preview",
+    );
+    // 图片预览：主进程读 data URL，右侧面板直接显示
+    const picPath = path.join(work, "pic.png");
+    await evaluate(`window.pi.openLocalPath(${JSON.stringify(picPath)})`);
+    await waitForExpr(
+      `Boolean(document.querySelector('img[src^="data:image/png"]'))`,
+      15_000,
+      "image preview",
+    );
+  });
+
+  // 17c. 回合文件改动卡片：折叠摘要 + 展开文件行（撤销/审查逻辑由单测覆盖）
+  await check("回合文件改动卡片", async () => {
+    // 虚拟列表只挂载可视区：先滚到底，保证末尾的卡片行会被挂载
+    await evaluate(
+      `(() => { const el = [...document.querySelectorAll('div')].find((e) => e.scrollHeight > e.clientHeight && e.querySelector('[data-chat-node]')); if (el) el.scrollTop = el.scrollHeight; })()`,
+    );
+    await sleep(300);
+    const meta = await evaluate(
+      `({ sessionFile: window.__pi.sessionFile, cwd: window.__pi.cwd, ts: [...window.__pi.messages].reverse().find((m) => m.role === "assistant")?.timestamp ?? 0 })`,
+    );
+    const debugRes = await evaluate(
+      `window.pi.turns.debug(${JSON.stringify({
+        id: "e2e-turn-changes",
+        sessionFile: meta.sessionFile,
+        root: meta.cwd,
+        baseline: "deadbeef",
+        afterTree: "deadbeef",
+        files: [{ path: "electron/session-index.js", additions: 240, deletions: 10 }],
+        additions: 240,
+        deletions: 10,
+        afterTimestamp: meta.ts,
+        createdAt: Date.now(),
+        undone: false,
+      })})`,
+    );
+    try {
+      await waitForExpr(`Boolean(document.querySelector('[data-turn-changes-card]'))`, 10_000, "turn changes card");
+    } catch (err) {
+      const dbg = await evaluate(
+        `JSON.stringify({ debugRes: ${JSON.stringify(debugRes)}, file: window.__pi.sessionFile, changes: window.__pi.turnChanges, rows: document.querySelectorAll('[data-chat-node]').length, text: document.body.innerText.slice(-200) })`,
+      );
+      throw new Error(`${err.message}; ${dbg}`);
+    }
+    const summary = await evaluate(
+      `document.querySelector('[data-turn-changes-card]').textContent`,
+    );
+    if (!summary.includes("1 个文件已更改") || !summary.includes("+240") || !summary.includes("-10")) {
+      throw new Error(`卡片摘要异常: ${summary.slice(0, 120)}`);
+    }
+    await evaluate(`document.querySelector('[data-turn-changes-card] button').click()`);
+    await waitForExpr(
+      `document.querySelector('[data-turn-changes-card]').textContent.includes('session-index.js')`,
+      5_000,
+      "turn changes expanded",
+    );
+    const expanded = await evaluate(
+      `document.querySelector('[data-turn-changes-card]').textContent`,
+    );
+    if (!expanded.includes("审查") || !expanded.includes("打开") || !expanded.includes("撤销")) {
+      throw new Error(`卡片操作缺失: ${expanded.slice(0, 160)}`);
+    }
+  });
+
   // 18. 阻塞对话框跟着会话走：在 A 等项目审批时去别的项目新建会话，
   //     对话框要被暂存而不是丢弃（丢掉 pi 会永远等，A 的回合卡死"停止"）。
   await check("切换会话保留待回答的审批对话框", async () => {
@@ -672,8 +813,10 @@ const answer: number = 42; // 高亮测试
       "审批对话框",
     );
     // 别的项目新建会话：对话框从界面消失，但 A 的 pi 仍在等回答
-    await evaluate(
-      `window.pi.createSession(${JSON.stringify(workB)}).then(r => JSON.stringify({ file: r.sessionFile }))`,
+    const createdB = JSON.parse(
+      await evaluate(
+        `window.pi.createSession(${JSON.stringify(workB)}).then(r => JSON.stringify({ file: r.sessionFile }))`,
+      ),
     );
     await waitForExpr(`window.__pi.dialog ? null : 'cleared'`, 5_000, "对话框清除");
     await evaluate(
@@ -697,6 +840,20 @@ const answer: number = 42; // 高亮测试
       ),
     );
     if (again.ok) throw new Error("对话框回答后仍留在待回答表里");
+
+    // 已确认的计划对话框不能被重放：切到 B 再切回 A，界面不能再要求确认
+    await evaluate(
+      `window.__piOpenSession(${JSON.stringify(createdB.file)}, ${JSON.stringify(workB)})`,
+    );
+    await sleep(300);
+    await evaluate(
+      `window.__piOpenSession(${JSON.stringify(createdA.file)}, ${JSON.stringify(workA)})`,
+    );
+    await sleep(800);
+    const replayed = await evaluate(
+      `window.__pi.dialog ? JSON.stringify(window.__pi.dialog) : null`,
+    );
+    if (replayed) throw new Error(`已确认的计划对话框被重放: ${replayed}`);
   });
 
   // 19. 项目树：创建项目后出现在侧栏的项目分组里

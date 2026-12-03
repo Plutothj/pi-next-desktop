@@ -130,6 +130,33 @@ export function registerWorkspaceHandlers() {
     }
   });
 
+  // 图片预览：读成 data URL 给 <img>，避免渲染层直接加载任意 file:// 路径。
+  const IMAGE_MIME = {
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    gif: "image/gif",
+    webp: "image/webp",
+    bmp: "image/bmp",
+    svg: "image/svg+xml",
+  };
+  safeHandle("files:readImage", (_e, { cwd, file, abs } = {}) => {
+    const resolved = resolveReadTarget(resolveRoot(cwd), file, abs);
+    if (resolved.error) return { ok: false, error: resolved.error };
+    const { target } = resolved;
+    const ext = path.extname(target).slice(1).toLowerCase();
+    const mime = IMAGE_MIME[ext];
+    if (!mime) return { ok: false, error: "不是支持的图片格式" };
+    try {
+      const stat = fs.statSync(target);
+      if (stat.size > 25_000_000) return { ok: false, error: "图片超过 25MB" };
+      const data = fs.readFileSync(target).toString("base64");
+      return { ok: true, dataUrl: `data:${mime};base64,${data}` };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
   // docx 预览：mammoth 转 HTML（保留标题/列表/表格结构，图片转 base64 内联）。
   safeHandle("files:readDoc", async (_e, { cwd, file, abs } = {}) => {
     const resolved = resolveReadTarget(resolveRoot(cwd), file, abs);

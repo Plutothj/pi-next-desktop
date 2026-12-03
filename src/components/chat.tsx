@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { mermaid } from "@streamdown/mermaid";
 import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
+import { defaultRehypePlugins } from "streamdown";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import { stripAttachmentBlocks, stripDirective, stripImageNotes, stripSkillBlock } from "@/lib/promptPrefixes";
 import { workerCodeHighlighter } from "@/lib/highlight-plugin";
@@ -41,12 +42,18 @@ import {
 import { Loader } from "@/components/ai-elements/loader";
 import { cn } from "@/lib/utils";
 import { FileDiff, editsOf } from "@/components/file-diff";
-import { blocksOf, textOf, type ContentBlock, type PiMessage, type ToolExec } from "@/lib/pi";
+import { TurnChangesCard } from "@/components/turn-changes";
+import { LocalLink } from "@/components/local-link";
+import { rehypeLinkify } from "@/lib/linkify";
+import { blocksOf, textOf, type ContentBlock, type PiMessage, type ToolExec, type TurnChange } from "@/lib/pi";
 import type { State } from "@/hooks/usePi";
 
 // 模块级常量：Streamdown 的 memo 比较 plugins 引用，别每次渲染新建对象。
 // code 插件把 Shiki 分词放进 Worker，主线程只收 token 数组。
 const MD_PLUGINS = { mermaid, code: workerCodeHighlighter };
+// assistant 正文里的 URL / 本地绝对路径 → 可点击 token（跳过 code/pre/a）
+const MD_COMPONENTS = { a: LocalLink } as any;
+const MD_REHYPE = [...Object.values(defaultRehypePlugins), rehypeLinkify] as any;
 // 正在写的那一块先不挂 code 插件：流式期间每个 delta 都会得到一段更长的代码，
 // 反复丢给 Worker 没有意义（而且首帧之前也没有高亮价值）。块结束后再换回高亮。
 const MD_PLUGINS_LIVE = { mermaid };
@@ -269,7 +276,9 @@ function Block({
     return (
       <MessageResponse
         className={cn("chat-md", liveText && "after:animate-pulse")}
+        components={MD_COMPONENTS}
         plugins={liveText ? MD_PLUGINS_LIVE : MD_PLUGINS}
+        rehypePlugins={MD_REHYPE}
         shikiTheme={liveText ? undefined : ["github-light", "github-dark-dimmed"]}
       >
         {shownText}
@@ -425,7 +434,9 @@ const UserMessage = memo(function UserMessage({
         {text ? (
           <MessageResponse
             className="chat-md"
+            components={MD_COMPONENTS}
             plugins={MD_PLUGINS}
+            rehypePlugins={MD_REHYPE}
             shikiTheme={["github-light", "github-dark-dimmed"]}
           >
             {text}
@@ -683,6 +694,7 @@ type TurnRow =
     }
   | { kind: "summary"; key: string; role: "compactionSummary" | "branchSummary" }
   | { kind: "bash"; key: string; message: PiMessage }
+  | { kind: "changes"; key: string; record: TurnChange }
   | { kind: "live"; key: "live"; startedAt?: number };
 
 // 每个会话记住离开时的滚动位置与已测行高：切回来先恢复阅读位置，
@@ -699,7 +711,9 @@ export function Transcript(props: {
   cwd: string;
   loading?: boolean;
   sessionKey?: string;
+  turnChanges?: TurnChange[];
   onFork?: (message: PiMessage) => void;
+  onUndoChange?: (record: TurnChange) => Promise<{ ok: boolean; error?: string } | null>;
 }) {
   const saved = props.sessionKey ? scrollCache.get(props.sessionKey) : undefined;
   const restore = Boolean(saved && !saved.atBottom);
@@ -720,7 +734,9 @@ function TranscriptBody({
   cwd,
   loading = false,
   sessionKey,
+  turnChanges,
   onFork,
+  onUndoChange,
   restore,
 }: {
   messages: PiMessage[];
@@ -730,7 +746,9 @@ function TranscriptBody({
   cwd: string;
   loading?: boolean;
   sessionKey?: string;
+  turnChanges?: TurnChange[];
   onFork?: (message: PiMessage) => void;
+  onUndoChange?: (record: TurnChange) => Promise<{ ok: boolean; error?: string } | null>;
   restore?: ScrollSnapshot;
 }) {
   const resolveAttachments = useSavedAttachments(cwd);
@@ -753,6 +771,11 @@ function TranscriptBody({
     const visible = messages.filter(
       (m) => m.role !== "toolResult" && m.role !== "system" && m.role !== "bashExecution",
     );
+    // 回合改动卡片：优先按"最后一条 assistant 消息时间戳"挂载，时间戳缺失/
+    // 对不上时退回 assistant 消息序号；都没有就挂到末尾。
+    const pendingChanges = new Set(turnChanges ?? []);
+    const tsOf = (value: unknown) =>
+      typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : undefined;
     let lastUserTs: number | undefined;
     let i = 0;
     while (i < visible.length) {
@@ -786,6 +809,23 @@ function TranscriptBody({
           startedAt: lastUserTs,
           message: lastMsg,
         });
+        const lastTs = tsOf(lastMsg.timestamp);
+        for (const record of pendingChanges) {
+          const byTime =
+            lastTs !== undefined &&
+            record.afterTimestamp !== undefined &&
+            tsOf(record.afterTimestamp) === lastTs;
+          // assistant 时间戳缺失时，用本回合用户消息时间戳兜底
+          const byUser =
+            record.afterTimestamp === undefined &&
+            record.userTimestamp !== undefined &&
+            lastUserTs !== undefined &&
+            tsOf(record.userTimestamp) === tsOf(lastUserTs);
+          if (byTime || byUser) {
+            pendingChanges.delete(record);
+            out.push({ kind: "changes", key: `c-${record.id}`, record });
+          }
+        }
         i = j;
         continue;
       }
@@ -800,8 +840,12 @@ function TranscriptBody({
     if (streamingStarted && (out.length === 0 || out[out.length - 1]?.kind === "user")) {
       out.push({ kind: "live", key: "live", startedAt: lastUserTs });
     }
+    // 时间戳/序号都对不上的记录别丢（旧会话、compaction 后序号漂移）
+    for (const record of pendingChanges) {
+      out.push({ kind: "changes", key: `c-${record.id}`, record });
+    }
     return out;
-  }, [messages, isStreaming, streamingStarted]);
+  }, [messages, isStreaming, streamingStarted, turnChanges]);
 
   const renderRow = (row: TurnRow): React.ReactNode => {
     switch (row.kind) {
@@ -837,6 +881,8 @@ function TranscriptBody({
         );
       case "bash":
         return <BashCard message={row.message} />;
+      case "changes":
+        return <TurnChangesCard record={row.record} onUndo={onUndoChange} />;
       case "live":
         return (
           <AssistantMessage
@@ -986,8 +1032,12 @@ function TranscriptBody({
 }
 
 /** 主聊天视图：完整会话状态包一层 Transcript。 */
-export function Chat(props: { state: State; onFork?: (message: PiMessage) => void }) {
-  const { state, onFork } = props;
+export function Chat(props: {
+  state: State;
+  onFork?: (message: PiMessage) => void;
+  onUndoChange?: (record: TurnChange) => Promise<{ ok: boolean; error?: string } | null>;
+}) {
+  const { state, onFork, onUndoChange } = props;
   return (
     <Transcript
       // 会话切换要重置分页状态与滚动位置（否则上一会话的 limit 会带过来）
@@ -997,7 +1047,9 @@ export function Chat(props: { state: State; onFork?: (message: PiMessage) => voi
       loading={state.loadingSession}
       messages={state.messages}
       sessionKey={state.sessionFile}
+      turnChanges={state.turnChanges}
       onFork={onFork}
+      onUndoChange={onUndoChange}
       streaming={state.streaming}
       tools={state.tools}
     />

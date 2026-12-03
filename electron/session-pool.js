@@ -9,7 +9,7 @@
 
 import { PiProcess } from "./pi-process.js";
 
-export function createSessionPool({ send, makeEnv, buildArgs, activeKey, idleMs = 10 * 60 * 1000 }) {
+export function createSessionPool({ send, makeEnv, buildArgs, activeKey, onEvent, idleMs = 10 * 60 * 1000 }) {
   const slots = new Map(); // key -> slot
   let seq = 0;
 
@@ -42,6 +42,8 @@ export function createSessionPool({ send, makeEnv, buildArgs, activeKey, idleMs 
     const proc = new PiProcess({
       onRecord(rec) {
         slot.lastActive = Date.now();
+        // 回合改动追踪：后台会话也要看到 turn 事件（否则切回来才补卡片）
+        onEvent?.(slot.file, slot.cwd, rec);
         if (rec.type === "extension_ui_request") {
           // 扩展 UI 状态按会话缓存（即使后台会话也要记，切过来要能还原）。
           if (rec.method === "setWidget") {
@@ -147,6 +149,15 @@ export function createSessionPool({ send, makeEnv, buildArgs, activeKey, idleMs 
     return true;
   }
 
+  /** 对话框已被回答：清掉槽里的暂存，切换回来不能再重放一次。 */
+  function clearDialog(file, id) {
+    const slot = file ? slots.get(file) : null;
+    if (!slot?.pendingDialog) return false;
+    if (id && slot.pendingDialog.id !== id) return false;
+    slot.pendingDialog = null;
+    return true;
+  }
+
   async function command(file, payload) {
     const slot = slots.get(file);
     if (!slot?.proc.running) throw new Error("pi 未运行");
@@ -230,6 +241,7 @@ export function createSessionPool({ send, makeEnv, buildArgs, activeKey, idleMs 
     activate,
     observe,
     stashDialog,
+    clearDialog,
     uiSnapshot,
     rebind,
     command,
@@ -240,6 +252,7 @@ export function createSessionPool({ send, makeEnv, buildArgs, activeKey, idleMs 
     trim,
     isRunning: (file) => Boolean(slots.get(file)?.proc.running),
     files: () => [...slots.keys()],
+    cwdOf: (file) => slots.get(file)?.cwd,
     count: () => slots.size,
   };
 }

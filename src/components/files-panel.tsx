@@ -24,6 +24,7 @@ import {
   SquareTerminalIcon,
 } from "lucide-react";
 import { CodeBlock, CodeBlockCopyButton } from "@/components/ai-elements/code-block";
+import { MessageResponse } from "@/components/ai-elements/message";
 import { ChangesPanel } from "@/components/changes-panel";
 import { Button } from "@/components/ui/button";
 import type { GitStatus, TreeEntry } from "@/lib/pi";
@@ -129,7 +130,14 @@ export function FilesPanel({
   const [_loading, setLoading] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<string[]>([]);
-  const [file, setFile] = useState<{ path: string; abs?: string; content: string } | null>(null);
+  const [file, setFile] = useState<{
+    path: string;
+    abs?: string;
+    content: string;
+    kind?: "text" | "markdown";
+  } | null>(null);
+  // 图片预览：data URL（主进程读文件，避免渲染层加载任意 file://）
+  const [image, setImage] = useState<{ path: string; abs?: string; src: string } | null>(null);
   // xlsx/xls 结构化预览（多 sheet）
   const [workbook, setWorkbook] = useState<{
     path: string;
@@ -233,6 +241,18 @@ export function FilesPanel({
     const ext = (abs ?? path).split(".").pop()?.toLowerCase() ?? "";
     setDoc(null);
     setPdf(null);
+    setImage(null);
+    if (["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"].includes(ext)) {
+      setFile(null);
+      setWorkbook(null);
+      const res = (await window.pi.readImage(cwd, path, abs).catch((err: Error) => ({
+        ok: false,
+        error: err.message,
+      }))) as { ok: boolean; dataUrl?: string; error?: string };
+      if (res.ok && res.dataUrl) setImage({ path, abs, src: res.dataUrl });
+      else setFile({ path, abs, content: `无法预览图片：${res.error ?? "未知错误"}` });
+      return;
+    }
     if (ext === "xlsx" || ext === "xls") {
       setFile(null);
       setWorkbook(null);
@@ -278,7 +298,12 @@ export function FilesPanel({
       return;
     }
     const res = await window.pi.readFile(cwd, path, abs);
-    setFile({ path, abs, content: res.content ?? res.error ?? "" });
+    setFile({
+      path,
+      abs,
+      content: res.content ?? res.error ?? "",
+      kind: ext === "md" || ext === "mdx" ? "markdown" : "text",
+    });
   };
 
   // 聊天附件 chip：收到请求就打开该绝对路径文件（预览面板直接展示）
@@ -445,6 +470,22 @@ export function FilesPanel({
     );
   }
 
+  if (image) {
+    return (
+      <div className="flex h-full min-h-0 flex-col">
+        <div className="flex shrink-0 items-center gap-1 border-b px-2 py-1">
+          <Button className="h-6 px-1.5" onClick={() => setImage(null)} size="sm" variant="ghost">
+            <ChevronLeftIcon className="size-3.5" />
+          </Button>
+          <span className="truncate font-mono text-[11px]">{image.path}</span>
+        </div>
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
+          <img alt={image.path} className="max-h-full max-w-full object-contain" src={image.src} />
+        </div>
+      </div>
+    );
+  }
+
   if (file) {
     const ext = (file.path.split(".").pop() ?? "").toLowerCase();
     const isTable = ext === "csv" || ext === "tsv";
@@ -459,6 +500,10 @@ export function FilesPanel({
         <div className="min-h-0 flex-1 overflow-auto">
           {isTable ? (
             <DelimitedTable content={file.content} dark={dark} delimiter={ext === "tsv" ? "\t" : ","} />
+          ) : file.kind === "markdown" ? (
+            <div className="p-4">
+              <MessageResponse className="chat-md text-sm">{file.content}</MessageResponse>
+            </div>
           ) : (
             <CodeBlock code={file.content} language={(LANGS[ext] ?? "text") as BundledLanguage}>
               <CodeBlockCopyButton />
