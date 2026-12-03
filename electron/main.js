@@ -40,6 +40,7 @@ import { installHrSkills } from "./hr-skills.js";
 import { installPlanModeExtension } from "./plan-mode-extension.js";
 import { installTableExtension } from "./table-extension.js";
 import { installTodoExtension } from "./todo-extension.js";
+import { createBrowserControl } from "./browser-control.js";
 import { installBrowserExtension } from "./browser-extension.js";
 import { clearBrowserData, readBrowserSettings, saveBrowserSettings } from "./browser-settings.js";
 import { registerUpdater } from "./updater.js";
@@ -105,6 +106,13 @@ safeHandle("board:abort", (_e, id) => agentBoard.abort(requireString(id, "id")))
 // 切会话只切这个指针，后台会话继续跑（不再被 switch_session 打断）。
 let activeSession = null;
 
+// 内置浏览器控制：AI 操作右侧 BrowserPanel 的 webview（CDP 走 Electron debugger）
+const browserControl = createBrowserControl({
+  userDataDir: APP_HOME,
+  send,
+  isEnabled: () => readBrowserSettings(AGENT_DIR).enabled,
+});
+
 // 每回合文件改动：prompt 前建 git 基线树，agent_settled 出改动清单。
 const turnTracker = createTurnTracker({ send });
 
@@ -154,6 +162,7 @@ function piEnv(rt) {
     ...rt.env,
     PATH: [taskManager.paths.binDir, path.dirname(rt.node), process.env.PATH ?? ""].join(path.delimiter),
     PI_DESKTOP_TERM_SOCK: taskManager.paths.sock,
+    PI_DESKTOP_BROWSER_SOCK: browserControl.socketPath,
     PI_CODING_AGENT_DIR: AGENT_DIR,
     PI_MEMORY_DIR: path.join(AGENT_DIR, "memory"),
     ...(rt.installRoot ? { PI_MANAGED_INSTALL_ROOT: rt.installRoot } : {}),
@@ -1038,10 +1047,26 @@ registerGitHandlers();
 registerWorkspaceHandlers();
 // 浏览器控制设置：Playwright 扩展每次调用前读同一个文件，改完立即生效
 safeHandle("browser:settings", () => readBrowserSettings(AGENT_DIR));
-safeHandle("browser:saveSettings", (_e, patch = {}) =>
-  saveBrowserSettings(AGENT_DIR, requireObject(patch, "patch")),
-);
-safeHandle("browser:clearData", () => clearBrowserData(AGENT_DIR));
+safeHandle("browser:saveSettings", (_e, patch = {}) => {
+  const next = saveBrowserSettings(AGENT_DIR, requireObject(patch, "patch"));
+  browserControl.applyCertificatePref(next.ignoreHttps);
+  return next;
+});
+safeHandle("browser:clearData", async () => {
+  const external = clearBrowserData(AGENT_DIR);
+  await browserControl.clearInternalData().catch(() => null);
+  return external.ok ? external : { ok: false, error: external.error };
+});
+safeHandle("browser:register", (_e, { id } = {}) => browserControl.register(Number(id)));
+safeHandle("browser:unregister", (_e, { id } = {}) => {
+  browserControl.unregister(Number(id));
+  return { ok: true };
+});
+// E2E / 调试：直接执行一条内置浏览器命令（与扩展共用同一套实现）
+safeHandle("browser:debugCommand", (_e, { op, args } = {}) => {
+  if (process.env.PI_DEBUG !== "1") return { ok: false, error: "debug only" };
+  return browserControl.run(String(op ?? ""), args ?? {});
+});
 registerConfigHandlers({ send });
 registerUpdater({ safeHandle, send });
 registerUsageHandlers();
@@ -1141,6 +1166,9 @@ app.whenReady().then(() => {
   // The bridge and its CLI must exist before pi starts, since pi's bash tool
   // uses the injected PATH / env to reach them.
   installTermCli(APP_HOME);
+  // 内置浏览器桥：扩展通过命名管道驱动右侧 webview
+  browserControl.start();
+  browserControl.applyCertificatePref(readBrowserSettings(AGENT_DIR).ignoreHttps);
   // auto 虚拟模型扩展（模型选择器里的 pi-desktop/auto：low→最便宜，high→最强）
   installAutoRouter(AGENT_DIR);
   installTodoExtension(AGENT_DIR);

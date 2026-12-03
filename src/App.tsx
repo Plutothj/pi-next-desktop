@@ -302,6 +302,15 @@ function Shell() {
   // 聊天里的本地路径 token：主进程已授权路径，这里只负责切到文件面板并预览
   useEffect(() => {
     return window.pi.onEvent((rec) => {
+      // AI 打开内置浏览器：右侧面板直接切过去（webview 挂载后自动注册）
+      if (rec.type === "browser_open") {
+        setPanel("browser");
+        return;
+      }
+      if (rec.type === "browser_close") {
+        setPanel((prev) => (prev === "browser" ? null : prev));
+        return;
+      }
       if (rec.type !== "preview_file" || typeof rec.path !== "string") return;
       setPanel("files");
       setPreviewFile({

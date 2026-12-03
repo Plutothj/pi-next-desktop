@@ -15,7 +15,7 @@ export function browserSettingsFile(agentDir) {
 export function readBrowserSettings(agentDir) {
   const fallback = {
     enabled: true,
-    channel: "chrome",
+    channel: "builtin",
     headless: false,
     ignoreHttps: false,
     profileDir: browserProfileDir(),
@@ -26,7 +26,7 @@ export function readBrowserSettings(agentDir) {
       ...fallback,
       ...raw,
       enabled: raw.enabled !== false,
-      channel: ["chrome", "msedge", "auto"].includes(raw.channel) ? raw.channel : "chrome",
+      channel: ["builtin", "chrome", "msedge", "auto"].includes(raw.channel) ? raw.channel : "builtin",
       headless: Boolean(raw.headless),
       ignoreHttps: Boolean(raw.ignoreHttps),
       profileDir: path.resolve(raw.profileDir || fallback.profileDir),
@@ -39,7 +39,7 @@ export function readBrowserSettings(agentDir) {
 export function saveBrowserSettings(agentDir, patch) {
   const current = readBrowserSettings(agentDir);
   const next = { ...current, ...(patch ?? {}) };
-  if (!["chrome", "msedge", "auto"].includes(next.channel)) next.channel = "chrome";
+  if (!["builtin", "chrome", "msedge", "auto"].includes(next.channel)) next.channel = "builtin";
   next.enabled = next.enabled !== false;
   next.headless = Boolean(next.headless);
   next.ignoreHttps = Boolean(next.ignoreHttps);

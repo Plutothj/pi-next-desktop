@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -51,11 +51,54 @@ const PICKER = `(async () => new Promise((resolve) => {
   document.addEventListener("click", done, true);
 }))()`;
 
+type WebviewNode = HTMLElement & {
+  getWebContentsId?: () => number;
+  executeJavaScript?: (code: string) => Promise<unknown>;
+};
+
 export function BrowserPanel({ cwd }: { cwd: string }) {
-  const [url, setUrl] = useState("https://");
+  const [url, setUrl] = useState("about:blank");
   const [input, setInput] = useState("https://");
   const [picked, setPicked] = useState<{ selector: string; text: string } | null>(null);
-  const view = useRef<HTMLElement | null>(null);
+  const view = useRef<WebviewNode | null>(null);
+
+  // 把 webview 的 guest webContents 注册给主进程：AI 的 browser_* 工具靠它
+  // 驱动右侧这个内置浏览器（不是另开外部 Chrome）。
+  useEffect(() => {
+    const node = view.current;
+    let id: number | null = null;
+    const register = () => {
+      try {
+        const next = node?.getWebContentsId?.();
+        if (next) {
+          id = next;
+          void window.pi.browser.register(next);
+        }
+      } catch {}
+    };
+    node?.addEventListener("dom-ready", register);
+    register();
+    return () => {
+      node?.removeEventListener("dom-ready", register);
+      if (id) void window.pi.browser.unregister(id);
+    };
+  }, [url]);
+
+  // 地址栏跟随 AI/页面内导航，但不改 key（避免重挂载打断运行中的页面）
+  useEffect(() => {
+    const node = view.current;
+    if (!node) return;
+    const onNavigate = (event: Event) => {
+      const next = (event as unknown as { url?: string }).url;
+      if (typeof next === "string") setInput(next);
+    };
+    node.addEventListener("did-navigate", onNavigate);
+    node.addEventListener("did-navigate-in-page", onNavigate);
+    return () => {
+      node.removeEventListener("did-navigate", onNavigate);
+      node.removeEventListener("did-navigate-in-page", onNavigate);
+    };
+  }, [url]);
 
   const go = () => {
     const next = /^[a-z]+:\/\//i.test(input.trim()) ? input.trim() : `https://${input.trim()}`;

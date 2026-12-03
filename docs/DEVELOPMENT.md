@@ -626,24 +626,27 @@ error 回给模型并**保持计划模式**，空意见则结束本回合。
   污染"本轮 diff"。撤销是危险操作，卡片里走 `useConfirm()`。
 - **限制**：只支持 git 仓库；二进制/超大文件不提供审查；撤销会覆盖回合后的手动修改。
 
-### 7.11.4 浏览器控制（Playwright，v0.5.0）
+### 7.11.4 浏览器控制（默认内置浏览器 + 可选 Playwright，v0.5.0）
 
-- **不自研 CDP**：优先用开源 Playwright（`playwright-core`）驱动**系统 Chrome/Edge**。
-  `browser-extension.js` 把扩展写到 `<AGENT_DIR>/extensions/browser-control.ts`，并把
-  `playwright-core` 按版本复制到 `extensions/node_modules/`；不下载 Chromium。
+- **默认内置**：AI 操作右侧 `BrowserPanel` 的 `<webview>`。主进程
+  `browser-control.js` 用 Electron 官方 `webContents.debugger`（CDP）发送可信
+  鼠标/键盘事件、`Page.captureScreenshot`，扩展通过 `PI_DESKTOP_BROWSER_SOCK`
+  命名管道调用；`browser_open` 事件会自动打开右侧面板，`browser_close` 关闭。
+  **不自研浏览器/渲染协议**——CDP 是 Electron 的官方调试 API。
+- **可选外部**：`设置 → 浏览器 → 默认浏览器` 选 Chrome/Edge/Auto 时，扩展改用
+  Playwright（`playwright-core` + 系统浏览器，不下载 Chromium）启动外部窗口；
+  默认值 `builtin`。
 - **工具**：`browser_navigate` / `browser_snapshot` / `browser_click` / `browser_type` /
   `browser_select` / `browser_press` / `browser_scroll` / `browser_history` /
   `browser_screenshot` / `browser_close`。snapshot 给每个可见交互元素打
   `data-pi-ref`，模型必须用返回的 selector；截图以 image content 回给模型。
-- **持久化**：Playwright `launchPersistentContext` 用 `<APP_HOME>/browser-profile`
-  （登录态/本地存储跨会话保留）。设置在 `<AGENT_DIR>/browser-control.json`
+- **持久化/设置**：内置浏览器用 `persist:browser` 分区；外部模式用
+  `<APP_HOME>/browser-profile`。设置在 `<AGENT_DIR>/browser-control.json`
   （enabled/channel/headless/ignoreHttps/profileDir），扩展每次调用前读取，改完
-  立即生效；`设置 → 浏览器` 面板可切换/清数据。
-- **前端动线**：先用 `pi-bg "npm run dev"` 起服务，再 `browser_navigate` 到
-  localhost；snapshot → click/type → screenshot 验证。
-- **测试**：`tests/browser-extension.test.mjs` 用 jiti 加载安装后的扩展，Playwright
-  无头 Chrome 跑导航/输入/点击/截图；CI 无 Chrome 时自动跳过。
-- 注意：这是**外部浏览器窗口**，不是右侧内置 `<webview>` 面板；后者仍供手动预览。
+  立即生效；清除数据同时清内置分区与外部 profile。
+- **测试**：E2E「AI 内置浏览器（CDP）」起本地 HTTP 页，真实走
+  navigate/type/click/screenshot/close；`tests/browser-extension.test.mjs` 用 jiti
+  加载扩展 + Playwright 无头 Chrome 测外部模式（CI 无 Chrome 自动跳过）。
 
 ### 7.11.5 正文链接 token 与文件预览（v0.5.0）
 

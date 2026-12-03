@@ -88,7 +88,7 @@ export function BrowserControlPanel() {
           <div className="min-w-0 flex-1">
             <div className="text-xs font-medium">默认浏览器</div>
             <div className="mt-0.5 text-[11px] text-muted-foreground">
-              Auto 会先找 Chrome，再找 Edge。使用系统浏览器，不额外下载 Chromium。
+              内置浏览器跟随右侧面板；外部模式用系统 Chrome/Edge（不额外下载 Chromium）。
             </div>
           </div>
           <Select value={settings.channel} onValueChange={(value) => void update({ channel: value as BrowserSettings["channel"] })}>
@@ -130,7 +130,7 @@ export function BrowserControlPanel() {
       >
         <div className="flex items-center gap-3 py-2">
           <div className="min-w-0 flex-1 text-[11px] text-muted-foreground">
-            清除 Cookie、登录态、localStorage 和缓存。不会影响你日常使用的浏览器配置。
+            清除内置浏览器的 Cookie、登录态、localStorage 和缓存（外部模式同时清 Playwright profile）。
           </div>
           <Button
             className="shrink-0 text-destructive"

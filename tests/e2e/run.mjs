@@ -3,6 +3,7 @@
 // CI：ubuntu 用 xvfb-run（见 ci.yml 的 e2e job）。
 // 用隔离的 fixture agent 目录（假供应商，无需密钥），不碰用户真实配置。
 import { spawn } from "node:child_process";
+import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -375,6 +376,64 @@ async function main() {
     await waitForExpr(`document.body.textContent.includes('当前版本')`, 10_000, "about panel");
   });
 
+  // 5b. AI 内置浏览器：主进程 CDP 驱动右侧 webview（可信点击/输入/截图）
+  await check("AI 内置浏览器（CDP）", async () => {
+    // 关掉设置弹窗，让右侧面板可见
+    await evaluate(
+      `[...document.querySelectorAll('button')].find((b) => b.textContent.includes('返回工作区'))?.click()`,
+    );
+    await sleep(300);
+    const server = http.createServer((_req, res) => {
+      res.setHeader("content-type", "text/html; charset=utf-8");
+      res.end(
+        `<!doctype html><html><head><title>内置浏览器测试</title></head><body>
+          <h1>内置浏览器测试</h1><input id="name" placeholder="name" />
+          <button id="go" onclick="document.getElementById('out').textContent = document.getElementById('name').value">Go</button>
+          <div id="out"></div></body></html>`,
+      );
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    try {
+      const nav = await evaluate(
+        `window.pi.browser.debugCommand("navigate", { url: "http://127.0.0.1:${port}/" }).then((r) => JSON.stringify(r))`,
+      );
+      const navRes = JSON.parse(nav);
+      if (!navRes.ok || !String(navRes.text).includes("内置浏览器测试")) {
+        throw new Error(`内置浏览器导航失败: ${nav.slice(0, 240)}`);
+      }
+      const typed = JSON.parse(
+        await evaluate(
+          `window.pi.browser.debugCommand("type", { selector: "#name", text: "pi-desktop" }).then((r) => JSON.stringify(r))`,
+        ),
+      );
+      if (!typed.ok || !String(typed.text).includes("pi-desktop")) {
+        throw new Error(`内置浏览器输入失败: ${JSON.stringify(typed).slice(0, 200)}`);
+      }
+      const clicked = JSON.parse(
+        await evaluate(
+          `window.pi.browser.debugCommand("click", { selector: "#go" }).then((r) => JSON.stringify(r))`,
+        ),
+      );
+      if (!clicked.ok || !String(clicked.text).includes("pi-desktop")) {
+        throw new Error(`内置浏览器点击失败: ${JSON.stringify(clicked).slice(0, 200)}`);
+      }
+      const shot = JSON.parse(
+        await evaluate(`window.pi.browser.debugCommand("screenshot").then((r) => JSON.stringify(r))`),
+      );
+      if (!shot.ok || String(shot.data ?? "").length < 1000) {
+        throw new Error("内置浏览器截图异常");
+      }
+      await evaluate(`window.pi.browser.debugCommand("close")`);
+      await sleep(300);
+      if (await evaluate(`Boolean(document.querySelector("webview"))`)) {
+        throw new Error("浏览器关闭后 webview 仍存在");
+      }
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
   // 6. 会话搜索 IPC 结构
   await check("会话搜索 IPC", async () => {
     const r = await evaluate(`window.pi.searchSessions('e2e-no-such-thing').then(r => JSON.stringify({ hasHits: Array.isArray(r.hits), scanned: r.scanned >= 0 }))`);
@@ -740,7 +799,15 @@ const answer: number = 42; // 高亮测试
   await check("回合文件改动卡片", async () => {
     // 虚拟列表只挂载可视区：先滚到底，保证末尾的卡片行会被挂载
     await evaluate(
-      `(() => { const el = [...document.querySelectorAll('div')].find((e) => e.scrollHeight > e.clientHeight && e.querySelector('[data-chat-node]')); if (el) el.scrollTop = el.scrollHeight; })()`,
+      `(() => {
+        let el = document.querySelector('[data-chat-node]');
+        while (el) {
+          const style = getComputedStyle(el);
+          if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && el.scrollHeight > el.clientHeight) break;
+          el = el.parentElement;
+        }
+        if (el) el.scrollTop = el.scrollHeight;
+      })()`,
     );
     await sleep(300);
     const meta = await evaluate(

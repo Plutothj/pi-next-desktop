@@ -23,6 +23,9 @@ contextBridge.exposeInMainWorld("pi", {
     settings: () => ipcRenderer.invoke("browser:settings"),
     saveSettings: (patch) => ipcRenderer.invoke("browser:saveSettings", patch),
     clearData: () => ipcRenderer.invoke("browser:clearData"),
+    register: (id) => ipcRenderer.invoke("browser:register", { id }),
+    unregister: (id) => ipcRenderer.invoke("browser:unregister", { id }),
+    debugCommand: (op, args) => ipcRenderer.invoke("browser:debugCommand", { op, args }),
   },
   turns: {
     list: (sessionFile) => ipcRenderer.invoke("turns:list", { sessionFile }),

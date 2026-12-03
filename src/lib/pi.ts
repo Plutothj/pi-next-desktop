@@ -69,7 +69,7 @@ export type TurnFileChange = {
 
 export type BrowserSettings = {
   enabled: boolean;
-  channel: "chrome" | "msedge" | "auto";
+  channel: "builtin" | "chrome" | "msedge" | "auto";
   headless: boolean;
   ignoreHttps: boolean;
   profileDir: string;
@@ -501,6 +501,12 @@ export type PiBridge = {
     settings: () => Promise<BrowserSettings>;
     saveSettings: (patch: Partial<BrowserSettings>) => Promise<BrowserSettings>;
     clearData: () => Promise<{ ok: boolean; error?: string }>;
+    register: (id: number) => Promise<{ ok: boolean }>;
+    unregister: (id: number) => Promise<{ ok: boolean }>;
+    debugCommand: (
+      op: string,
+      args?: Record<string, unknown>,
+    ) => Promise<{ ok: boolean; text?: string; url?: string; title?: string; data?: string; error?: string }>;
   };
   turns: {
     list: (sessionFile: string) => Promise<TurnChange[]>;
