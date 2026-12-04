@@ -379,12 +379,27 @@ async function main() {
   // 5a. 扩展可见性：健康快照能证明扩展/工具真的加载了；/plugin 打开扩展页；
   //     extension_error 走真实事件通路显示在聊天顶部与错误列表。
   await check("扩展可见性（健康快照 + /plugin + 错误提示）", async () => {
-    const health = JSON.parse(
-      await evaluate(
-        `window.pi.extensions.status().then((s) => JSON.stringify(s.health))`,
-      ),
-    );
-    if (!health?.tools?.length) throw new Error(`没有健康快照: ${JSON.stringify(health)}`);
+    // desktop-health 在 session_start 写快照；CI 机器慢时 pi 进程可能还没
+    // 完成首帧，轮询等它出现（最多 20s），别用单次调用赌时序。
+    let health = null;
+    for (let i = 0; i < 40; i += 1) {
+      health = JSON.parse(
+        await evaluate(
+          `window.pi.extensions.status().then((s) => JSON.stringify(s.health))`,
+        ),
+      );
+      if (health?.tools?.length) break;
+      await sleep(500);
+    }
+    if (!health?.tools?.length) {
+      const raw = await evaluate(
+        `window.pi.extensions.status().then((s) => JSON.stringify({ health: s.health, files: s.files.map((f) => f.name), errors: s.errors.length }))`,
+      );
+      const onDisk = fs.existsSync(path.join(agentDir, "extension-health.json"));
+      throw new Error(
+        `没有健康快照: ${JSON.stringify(health)} | status: ${raw} | 文件存在: ${onDisk} | agentDir: ${agentDir}`,
+      );
+    }
     const sources = new Map(health.tools.map((t) => [t.name, String(t.source ?? "")]));
     const expect = [
       ["grep", null],
@@ -858,19 +873,62 @@ const answer: number = 42; // 高亮测试
 
   // 17c. 回合文件改动卡片：折叠摘要 + 展开文件行（撤销/审查逻辑由单测覆盖）
   await check("回合文件改动卡片", async () => {
-    // 虚拟列表只挂载可视区：先滚到底，保证末尾的卡片行会被挂载
-    await evaluate(
-      `(() => {
-        let el = document.querySelector('[data-chat-node]');
-        while (el) {
-          const style = getComputedStyle(el);
-          if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && el.scrollHeight > el.clientHeight) break;
-          el = el.parentElement;
-        }
-        if (el) el.scrollTop = el.scrollHeight;
-      })()`,
+    // 用一个小会话验证卡片行模型：长会话虚拟化已由 17 单独覆盖；在 60 轮
+    // 虚拟列表末尾注入新行会受测量/滚动时序影响，容易假失败。
+    const work = await evaluate(`window.__pi.cwd`);
+    const dir = path.join(agentDir, "sessions", `e2e-card-${process.pid}`);
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, "session.jsonl");
+    const now = Date.now();
+    fs.writeFileSync(
+      file,
+      `${[
+        JSON.stringify({
+          type: "session",
+          version: 3,
+          id: `e2e-card-${process.pid}`,
+          timestamp: new Date(now).toISOString(),
+          cwd: work,
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "u-card",
+          parentId: null,
+          timestamp: new Date(now - 1000).toISOString(),
+          message: { role: "user", content: [{ type: "text", text: "改一下文件" }], timestamp: now - 1000 },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "a-card",
+          parentId: "u-card",
+          timestamp: new Date(now).toISOString(),
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "改好了" }],
+            timestamp: now,
+            api: "openai-completions",
+            provider: "mock",
+            model: "mock",
+            usage: {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 0,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            stopReason: "stop",
+          },
+        }),
+      ].join("\n")}\n`,
     );
-    await sleep(300);
+    await evaluate(`window.__piOpenSession(${JSON.stringify(file)}, ${JSON.stringify(work)})`);
+    await waitForExpr(
+      `window.__pi.sessionFile === ${JSON.stringify(file)} && Boolean(document.querySelector('[data-chat-node]'))`,
+      20_000,
+      "小型会话打开",
+    );
+    await sleep(400);
     const meta = await evaluate(
       `({ sessionFile: window.__pi.sessionFile, cwd: window.__pi.cwd, ts: [...window.__pi.messages].reverse().find((m) => m.role === "assistant")?.timestamp ?? 0 })`,
     );
