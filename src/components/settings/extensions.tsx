@@ -70,6 +70,34 @@ export function ExtensionsPanel({
   const extLogs = status?.logs.filter((line) =>
     /extension|plan-mode|desktop-health|browser-ext|pi-stderr/i.test(line),
   );
+  // 命令来源拆分：技能也会注册成 /skill:name，所以 82 个命令不等于 82 个扩展命令
+  const commandKinds = { extension: 0, skill: 0, prompt: 0 };
+  for (const command of status?.health?.commands ?? []) {
+    if (command.kind === "skill") commandKinds.skill += 1;
+    else if (command.kind === "prompt") commandKinds.prompt += 1;
+    else commandKinds.extension += 1;
+  }
+  // 目录扩展的来源可能是目录里的任意文件（如 pi-mobile/index.ts），按前缀归组
+  const lookupSource = (file: { path: string; dir: boolean }) => {
+    const exact = bySource.get(file.path) ?? bySource.get(file.path.replace(/[\\/]/g, "/"));
+    if (exact) return exact;
+    if (!file.dir) return undefined;
+    const prefix = `${file.path.replace(/[\\/]/g, "/").replace(/\/+$/, "")}/`;
+    const merged = { tools: [] as string[], commands: [] as string[] };
+    for (const [source, entry] of bySource) {
+      if (source.replace(/[\\/]/g, "/").startsWith(prefix)) {
+        merged.tools.push(...entry.tools);
+        merged.commands.push(...entry.commands);
+      }
+    }
+    return merged.tools.length || merged.commands.length ? merged : undefined;
+  };
+  // 不注册工具/命令、但确实在工作的应用内扩展：不要用「未注册」误导用户
+  const SPECIAL_SOURCES: Record<string, string> = {
+    "desktop-health.ts": "健康快照提供者",
+    "auto-router.ts": "虚拟模型提供者",
+    "pi-mobile": "远程访问模块",
+  };
 
   return (
     <div className="space-y-8">
@@ -88,7 +116,7 @@ export function ExtensionsPanel({
               {status?.health
                 ? status.health.error
                   ? "健康快照写入失败"
-                  : `已注册 ${status.health.tools?.length ?? 0} 个工具 · ${status.health.commands?.length ?? 0} 个命令`
+                  : `已注册 ${status.health.tools?.length ?? 0} 个工具（当前激活 ${activeTools.size}） · ${status.health.commands?.length ?? 0} 个命令`
                 : "还没有健康快照（新会话启动后生成）"}
             </span>
             <Button
@@ -112,6 +140,12 @@ export function ExtensionsPanel({
                 更新于 {relTime(status.health.updatedAt)}
                 {status.health.sessionFile ? ` · 会话 ${baseName(status.health.sessionFile)}` : ""}
               </p>
+              {status.health.commands?.length ? (
+                <p>
+                  命令构成：扩展 {commandKinds.extension} · 技能 {commandKinds.skill} · 模板{" "}
+                  {commandKinds.prompt}（技能注册为 /skill:名称，所以数量看起来多）
+                </p>
+              ) : null}
               {status.health.error ? <p className="text-destructive">{status.health.error}</p> : null}
             </div>
           ) : null}
@@ -125,7 +159,9 @@ export function ExtensionsPanel({
                 <span
                   className="flex items-center gap-1 rounded-md border bg-background/60 px-1.5 py-0.5 font-mono text-[10px]"
                   key={tool.name}
-                  title={`来源：${tool.source ?? "未知"}`}
+                  title={`${tool.name} · 来源：${tool.source ?? "未知"} · ${
+                    activeTools.has(tool.name) ? "当前激活" : "已注册但未激活"
+                  }${tool.exposure ? ` · ${tool.exposure}` : ""}`}
                 >
                   {activeTools.has(tool.name) ? (
                     <span className="size-1.5 rounded-full bg-emerald-500" />
@@ -137,7 +173,9 @@ export function ExtensionsPanel({
               ))}
             </div>
             <p className="text-[10px] text-muted-foreground">
-              绿点 = 当前会话激活；灰点 = 已注册但未启用。
+              绿点 = 当前会话激活；灰点 = 已注册但未激活。常见灰点：powershell（Windows
+              备选 shell，默认用 bash）、codemode / tool_search（按设置与模型能力启用）、
+              以及 deferred / 实验性工具。未激活不是加载失败。
             </p>
           </div>
         ) : null}
@@ -153,8 +191,17 @@ export function ExtensionsPanel({
           <p className="text-xs text-muted-foreground">扩展目录为空。</p>
         ) : (
           status.files.map((file) => {
-            const entry = bySource.get(file.path) ?? bySource.get(file.path.replace(/[\\/]/g, "/"));
+            const entry = lookupSource(file);
             const count = (entry?.tools.length ?? 0) + (entry?.commands.length ?? 0);
+            const name = baseName(file.name);
+            const special =
+              name === "desktop-health.ts"
+                ? status?.health
+                  ? "健康快照运行中"
+                  : "等待健康快照"
+                : SPECIAL_SOURCES[name];
+            const label =
+              count > 0 ? `已注册 ${count} 项` : special ?? "无工具/命令";
             return (
               <div className="flex items-center gap-4 rounded-xl border bg-card/40 px-5 py-3.5" key={file.path}>
                 <div className="min-w-0 flex-1">
@@ -162,11 +209,16 @@ export function ExtensionsPanel({
                   <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground" title={file.path}>
                     {file.path}
                   </p>
+                  {count > 0 ? (
+                    <p className="mt-0.5 text-[10px] text-muted-foreground">
+                      {entry?.tools.length ? `${entry.tools.length} 个工具` : ""}
+                      {entry?.tools.length && entry?.commands.length ? " · " : ""}
+                      {entry?.commands.length ? `${entry.commands.length} 个命令` : ""}
+                    </p>
+                  ) : null}
                 </div>
                 <div className="shrink-0 text-right">
-                  <Badge variant={count > 0 ? "secondary" : "outline"}>
-                    {count > 0 ? `已注册 ${count} 项` : "未注册工具/命令"}
-                  </Badge>
+                  <Badge variant={count > 0 || special ? "secondary" : "outline"}>{label}</Badge>
                   <p className="mt-1 text-[10px] text-muted-foreground">
                     {file.dir ? "目录" : `${Math.max(1, Math.round((file.bytes ?? 0) / 1024))} KB`} ·{" "}
                     {relTime(file.mtime)}
@@ -177,8 +229,10 @@ export function ExtensionsPanel({
           })
         )}
         <p className="text-[10px] text-muted-foreground">
-          「未注册工具/命令」不一定是坏事：只监听事件、提供 skill/prompt 或注入状态的扩展不会注册工具。
-          只要上面的健康快照在更新，说明扩展加载流程正常。
+          「无工具/命令」不一定是坏事：desktop-health 只写快照、auto-router 只注册虚拟模型、
+          pi-mobile 通过命令提供服务；这类扩展仍会在标题/状态里标出用途。目录扩展按目录
+          前缀归组（例如 pi-mobile/index.ts 也算 pi-mobile 的）。只要上面的健康快照在更新，
+          说明扩展加载流程正常。
         </p>
       </Section>
 
