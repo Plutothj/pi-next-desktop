@@ -242,6 +242,10 @@ export type ProviderModel = {
   contextWindow?: number;
   maxTokens?: number;
   cost?: ProviderModelCost;
+  /** pi 思考档位映射：null=明确不支持；缺失=走 pi 默认（xhigh/max 需显式值）. */
+  thinkingLevelMap?: Partial<Record<ThinkingLevel, string | null>>;
+  /** pi 供应商兼容参数（openai-completions 的 thinkingFormat 等）. */
+  compat?: Record<string, unknown>;
 };
 
 // cfg:fetchModels 返回的模型：provider 端点数据 + models.dev 元数据合并

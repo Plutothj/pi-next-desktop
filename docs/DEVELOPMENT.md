@@ -516,11 +516,18 @@ pi 内部档位解析顺序：会话内 > `settings.modelThinkingLevels[provider
   `get_state.thinkingLevel` 并以实际值为准写回记忆（用户看到的就是真正生效的档位）。
 - reducer 处理 `thinking_level_changed` / `model_select`，模型/档位被 pi 或扩展
   改动时 UI 自动跟随；切模型/切会话后重新拉取可用档位。
-- 自定义模型想要 `max`，必须在 `models.json` 里给该模型加
-  `thinkingLevelMap: { "xhigh": "...", "max": "..." }`（值是该供应商认识的
-  effort/预算标识），否则 pi 不会提供这两档。实际发请求时由各 API adapter 把
-  档位映射成供应商参数（Anthropic budget tokens、OpenAI `reasoning.effort`、
+- 自定义模型想要 `max`，必须给该模型配置 `thinkingLevelMap: { "xhigh": "...", "max": "..." }`
+  （值是该供应商认识的 effort/预算标识），否则 pi 不会提供这两档。实际发请求时由各
+  API adapter 把档位映射成供应商参数（Anthropic budget tokens、OpenAI `reasoning.effort`、
   DeepSeek/ZAI `thinking` + `reasoning_effort` 等）。
+- **配置入口（v0.5.x）**：设置 → 模型设置 → 编辑供应商 → 模型行「参数」：
+  - **推理档位**：勾选 minimal..max，并填每个档位的「发送值」（默认档位名）。
+    xhigh/max 必须显式启用 + 发送值才会出现在输入框选择器里；取消勾选写 `null`。
+  - **推理格式**（仅 openai-completions）：自动 / openai / deepseek / zai / qwen /
+    openrouter … 写到每个模型的 `compat.thinkingFormat`，决定 effort 用哪个字段发送。
+  - `saveProvider` / `readProviders` 必须保留并回传 `thinkingLevelMap` 与 `compat`
+    （历史上保存会丢掉这两个字段），否则用户配好的档位一编辑供应商就没了。
+  - 保存后 pi 重启才加载新的模型定义（界面提示「保存后 pi 会重启」）。
 
 ### 7.10 文件预览（xlsx / docx / pdf）
 

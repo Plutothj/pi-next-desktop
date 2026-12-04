@@ -71,12 +71,42 @@ export function listProviders() {
         contextWindow: m.contextWindow,
         maxTokens: m.maxTokens,
         cost: m.cost,
+        // pi 的思考档位映射与供应商兼容参数：编辑器要能看到并保留
+        ...(m.thinkingLevelMap ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
+        ...(m.compat ? { compat: m.compat } : {}),
       })),
     };
   });
 }
 
 // 密钥内容（含掩码片段）不再回传渲染层，列表只标 hasKey。
+
+// pi 的思考档位：把编辑器传来的 map 收敛成合法键值（string 或 null）。
+// null = 明确不支持；undefined/缺失 = 该档位走 pi 默认（minimal..high 可用）。
+const THINKING_LEVEL_KEYS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+function cleanThinkingLevelMap(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out = {};
+  for (const key of THINKING_LEVEL_KEYS) {
+    if (!(key in raw)) continue;
+    const value = raw[key];
+    if (value === null) out[key] = null;
+    else if (typeof value === "string" && value.trim()) out[key] = value.trim();
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+// compat 是 pi 的供应商兼容参数（thinkingFormat / supportsReasoningEffort 等）。
+// 编辑器只改 thinkingFormat，其余键原样保留。
+function cleanCompat(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === undefined) continue;
+    out[key] = value;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
 
 export function saveProvider({ name, displayName, api, baseUrl, apiKey, headers, models }) {
   if (!name) throw new Error("provider 名字不能为空");
@@ -100,17 +130,31 @@ export function saveProvider({ name, displayName, api, baseUrl, apiKey, headers,
     return true;
   });
   if (unique.length) {
-    next.models = unique.map((m) => ({
-      id: m.id,
-      name: m.name || m.id,
-      api: m.api || api,
-      baseUrl: m.baseUrl || baseUrl,
-      reasoning: Boolean(m.reasoning),
-      input: m.input ?? ["text"],
-      cost: m.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: m.contextWindow ?? 200000,
-      maxTokens: m.maxTokens ?? 32000,
-    }));
+    // 同 id 的旧模型作为基底：编辑器没暴露的字段（samplingParams 等）不丢；
+    // thinkingLevelMap/compat 由编辑器显式管理，清空时要真的删掉。
+    const previous = new Map((existing.models ?? []).map((m) => [m.id, m]));
+    next.models = unique.map((m) => {
+      const base = previous.get(m.id) ?? {};
+      const model = {
+        ...base,
+        id: m.id,
+        name: m.name || m.id,
+        api: m.api || api,
+        baseUrl: m.baseUrl || baseUrl,
+        reasoning: Boolean(m.reasoning),
+        input: m.input ?? ["text"],
+        cost: m.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: m.contextWindow ?? 200000,
+        maxTokens: m.maxTokens ?? 32000,
+      };
+      const thinkingLevelMap = cleanThinkingLevelMap(m.thinkingLevelMap);
+      if (thinkingLevelMap) model.thinkingLevelMap = thinkingLevelMap;
+      else delete model.thinkingLevelMap;
+      const compat = cleanCompat(m.compat);
+      if (compat) model.compat = compat;
+      else delete model.compat;
+      return model;
+    });
   } else if (existing.models) {
     next.models = existing.models;
   }

@@ -25,7 +25,34 @@ import type {
   ProviderInfo,
   ProviderModel,
   ProviderModelCost,
+  ThinkingLevel,
 } from "@/lib/pi";
+
+// 思考档位（off 不在映射编辑器里编辑：它是"关"，没有发送值）
+const REASONING_LEVELS: Exclude<ThinkingLevel, "off">[] = [
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+// pi 的 openai-completions 兼容格式；自动=不写 compat，由 pi 按供应商/模型推断
+const THINKING_FORMATS = [
+  { value: "auto", label: "自动检测" },
+  { value: "openai", label: "OpenAI（reasoning_effort）" },
+  { value: "deepseek", label: "DeepSeek（thinking + reasoning_effort）" },
+  { value: "zai", label: "Z.ai / GLM" },
+  { value: "qwen", label: "Qwen（enable_thinking）" },
+  { value: "qwen-chat-template", label: "Qwen（chat_template_kwargs）" },
+  { value: "openrouter", label: "OpenRouter（reasoning.effort）" },
+  { value: "together", label: "Together" },
+  { value: "baseten", label: "Baseten" },
+  { value: "ant-ling", label: "Ant Ling" },
+  { value: "string-thinking", label: "字符串 thinking" },
+  { value: "chat-template", label: "自定义 chat_template" },
+];
 
 // 常用供应商预设：一键填 id / baseUrl / 协议，配合「获取模型列表」即点即用
 const PROVIDER_PRESETS = [
@@ -152,6 +179,9 @@ type ModelDraft = {
   maxTokens?: number;
   cost?: ProviderModelCost;
   effort?: string[];
+  // pi 的思考档位映射与供应商兼容参数（编辑器可配）
+  thinkingLevelMap?: Partial<Record<ThinkingLevel, string | null>>;
+  compat?: Record<string, unknown>;
 };
 
 const toDrafts = (models: ProviderModel[] | undefined): ModelDraft[] =>
@@ -163,6 +193,8 @@ const toDrafts = (models: ProviderModel[] | undefined): ModelDraft[] =>
     contextWindow: m.contextWindow,
     maxTokens: m.maxTokens,
     cost: m.cost,
+    thinkingLevelMap: m.thinkingLevelMap,
+    compat: m.compat,
   }));
 
 const fmtTokens = (n?: number) => {
@@ -224,6 +256,13 @@ function ProviderForm({
   const [baseUrl, setBaseUrl] = useState(initial?.baseUrl ?? "");
   const [apiKey, setApiKey] = useState("");
   const [api, setApi] = useState(initial?.api ?? "openai-completions");
+  // 供应商级推理格式（写到每个模型的 compat.thinkingFormat；auto=不写，让 pi 推断）
+  const [thinkingFormat, setThinkingFormat] = useState(() => {
+    const value = (initial?.models ?? [])
+      .map((m) => (m.compat && typeof m.compat.thinkingFormat === "string" ? m.compat.thinkingFormat : ""))
+      .find(Boolean);
+    return value || "auto";
+  });
   const [saving, setSaving] = useState(false);
   const [rows, setRows] = useState<ModelDraft[]>(() => toDrafts(initial?.models));
   // 自定义请求头草稿（键值对）
@@ -371,6 +410,10 @@ function ProviderForm({
       const id = r.id.trim();
       if (!id || seen.has(id)) return [];
       seen.add(id);
+      // 推理格式写到每个模型；auto=删掉该键，保留其它 compat 参数
+      const compat = { ...(r.compat ?? {}) };
+      if (thinkingFormat !== "auto") compat.thinkingFormat = thinkingFormat;
+      else delete compat.thinkingFormat;
       return [
         {
           id,
@@ -380,6 +423,8 @@ function ProviderForm({
           contextWindow: r.contextWindow,
           maxTokens: r.maxTokens,
           cost: r.cost,
+          ...(r.thinkingLevelMap ? { thinkingLevelMap: r.thinkingLevelMap } : {}),
+          ...(Object.keys(compat).length ? { compat } : {}),
         },
       ];
     });
@@ -528,7 +573,12 @@ function ProviderForm({
 
       <div className="space-y-2">
         <div className="flex items-center justify-between">
-          <span className="text-xs text-muted-foreground">模型（{rows.length}）</span>
+          <span className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+            模型（{rows.length}）
+            <span className="truncate text-[10px] text-muted-foreground/70">
+              点模型的上下文 chip 配置推理档位 / 发送值
+            </span>
+          </span>
           <div className="flex gap-1">
             <Button
               className="h-7 gap-1 text-xs"
@@ -564,6 +614,27 @@ function ProviderForm({
             </Button>
           </div>
         </div>
+
+        {api === "openai-completions" ? (
+          <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/20 px-2 py-1.5">
+            <span className="text-xs text-muted-foreground">推理格式</span>
+            <Select onValueChange={setThinkingFormat} value={thinkingFormat}>
+              <SelectTrigger className="h-7 w-64 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {THINKING_FORMATS.map((format) => (
+                  <SelectItem key={format.value} value={format.value}>
+                    {format.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <span className="text-[10px] text-muted-foreground">
+              决定档位怎么发给供应商；自动按模型名/BaseURL 推断，不确定时选对应格式。推理档位在模型的「参数」里配置。
+            </span>
+          </div>
+        ) : null}
 
         {available ? (
           <div className="rounded-md border bg-background/60 p-2">
@@ -662,7 +733,7 @@ function ProviderForm({
                         : "text-muted-foreground",
                     )}
                     onClick={() => setParamsOpen(paramsOpen === i ? null : i)}
-                    title="上下文 / 最大输出 / 价格，点击编辑"
+                    title="上下文 / 最大输出 / 价格 / 推理档位，点击编辑"
                     type="button"
                   >
                     {row.contextWindow ? fmtTokens(row.contextWindow) : "参数"}
@@ -691,7 +762,11 @@ function ProviderForm({
                   </Button>
                 </div>
                 {paramsOpen === i ? (
-                  <ModelParamsEditor onChange={(patch) => updateRow(i, patch)} row={row} />
+                  <ModelParamsEditor
+                    key={`params-${i}`}
+                    onChange={(patch) => updateRow(i, patch)}
+                    row={row}
+                  />
                 ) : null}
               </div>
             ))}
@@ -756,6 +831,8 @@ function ModelParamsEditor({
   const [max, setMax] = useState(row.maxTokens ? String(row.maxTokens) : "");
   const [ci, setCi] = useState(row.cost?.input != null ? String(row.cost.input) : "");
   const [co, setCo] = useState(row.cost?.output != null ? String(row.cost.output) : "");
+  // 档位发送值的输入草稿：允许暂时清空，不立刻把档位写成空（pi 会丢弃空值）
+  const [levelDrafts, setLevelDrafts] = useState<Record<string, string>>({});
 
   const applyTokens = (field: "contextWindow" | "maxTokens", v: string) => {
     if (field === "contextWindow") setCtx(v);
@@ -789,41 +866,139 @@ function ModelParamsEditor({
   };
 
   const inputCls = "h-7 w-20 border-transparent bg-muted/50 px-1.5 font-mono text-[11px] focus-visible:bg-background";
+  const levelState = (level: (typeof REASONING_LEVELS)[number]) => {
+    const raw = row.thinkingLevelMap?.[level];
+    const enabled =
+      raw === null ? false : level === "xhigh" || level === "max" ? raw !== undefined : true;
+    return { enabled, value: typeof raw === "string" ? raw : "" };
+  };
+  const updateLevel = (level: string, enabled: boolean, value?: string) => {
+    const map = { ...(row.thinkingLevelMap ?? {}) } as Record<string, string | null>;
+    if (!enabled) {
+      map[level] = null;
+    } else {
+      const current = typeof map[level] === "string" ? map[level] : "";
+      map[level] = (value ?? current).trim() || level;
+    }
+    onChange({ thinkingLevelMap: map as ModelDraft["thinkingLevelMap"] });
+  };
+  const prefillFromCatalog = () => {
+    const map: Record<string, string | null> = {};
+    for (const level of REASONING_LEVELS) {
+      const suggested = (row.effort ?? []).find((v) => v.toLowerCase() === level);
+      map[level] = suggested ?? (level === "xhigh" || level === "max" ? null : level);
+    }
+    onChange({ thinkingLevelMap: map as ModelDraft["thinkingLevelMap"] });
+  };
   return (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-dashed bg-muted/20 px-2 py-1.5 text-[11px] text-muted-foreground">
-      <label className="flex items-center gap-1">
-        上下文
-        <Input
-          className={inputCls}
-          onChange={(e) => applyTokens("contextWindow", e.target.value)}
-          placeholder="如 200k / 1m"
-          value={ctx}
-        />
-      </label>
-      <label className="flex items-center gap-1">
-        最大输出
-        <Input
-          className={inputCls}
-          onChange={(e) => applyTokens("maxTokens", e.target.value)}
-          placeholder="如 8k"
-          value={max}
-        />
-      </label>
-      <label className="flex items-center gap-1">
-        价格 $/Mtok
-        <Input
-          className={cn(inputCls, "w-16")}
-          onChange={(e) => applyCost("input", e.target.value)}
-          placeholder="输入"
-          value={ci}
-        />
-        <Input
-          className={cn(inputCls, "w-16")}
-          onChange={(e) => applyCost("output", e.target.value)}
-          placeholder="输出"
-          value={co}
-        />
-      </label>
+    <div className="space-y-1.5 rounded-md border border-dashed bg-muted/20 px-2 py-1.5 text-[11px] text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <label className="flex items-center gap-1">
+          上下文
+          <Input
+            className={inputCls}
+            onChange={(e) => applyTokens("contextWindow", e.target.value)}
+            placeholder="如 200k / 1m"
+            value={ctx}
+          />
+        </label>
+        <label className="flex items-center gap-1">
+          最大输出
+          <Input
+            className={inputCls}
+            onChange={(e) => applyTokens("maxTokens", e.target.value)}
+            placeholder="如 8k"
+            value={max}
+          />
+        </label>
+        <label className="flex items-center gap-1">
+          价格 $/Mtok
+          <Input
+            className={cn(inputCls, "w-16")}
+            onChange={(e) => applyCost("input", e.target.value)}
+            placeholder="输入"
+            value={ci}
+          />
+          <Input
+            className={cn(inputCls, "w-16")}
+            onChange={(e) => applyCost("output", e.target.value)}
+            placeholder="输出"
+            value={co}
+          />
+        </label>
+      </div>
+
+      {row.reasoning ? (
+        <div className="space-y-1 border-t border-dashed pt-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-medium text-foreground/80">推理档位</span>
+            <span className="text-[10px]">
+              选择器只显示启用的档位；「发送值」是该档位发给供应商的 effort / budget 值
+            </span>
+            {row.effort?.length ? (
+              <button
+                className="ml-auto rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10"
+                onClick={prefillFromCatalog}
+                title={`按 models.dev 建议预填：${row.effort.join(" / ")}`}
+                type="button"
+              >
+                按 models.dev 预填
+              </button>
+            ) : null}
+          </div>
+          <div className="grid grid-cols-2 gap-x-3 gap-y-1 sm:grid-cols-3">
+            {REASONING_LEVELS.map((level) => {
+              const state = levelState(level);
+              const draft = levelDrafts[level];
+              return (
+                <label className="flex items-center gap-1.5" key={level}>
+                  <input
+                    checked={state.enabled}
+                    className="accent-primary size-3.5"
+                    onChange={(e) => updateLevel(level, e.target.checked, state.value)}
+                    type="checkbox"
+                  />
+                  <span
+                    className={cn(
+                      "w-14 shrink-0 font-mono text-[10px]",
+                      state.enabled ? "text-foreground/80" : "text-muted-foreground/50",
+                    )}
+                  >
+                    {level}
+                  </span>
+                  <Input
+                    className={cn(inputCls, "h-6 w-20")}
+                    disabled={!state.enabled}
+                    onBlur={() => {
+                      setLevelDrafts((prev) => {
+                        const next = { ...prev };
+                        delete next[level];
+                        return next;
+                      });
+                    }}
+                    onChange={(e) => {
+                      const text = e.target.value;
+                      setLevelDrafts((prev) => ({ ...prev, [level]: text }));
+                      if (text.trim()) updateLevel(level, true, text);
+                    }}
+                    placeholder={level}
+                    title={`${level} 的发送值（留空/使用占位值 = ${level}）`}
+                    value={draft ?? state.value}
+                  />
+                </label>
+              );
+            })}
+          </div>
+          <p className="text-[10px] text-muted-foreground">
+            xhigh / max 必须启用并填写发送值，否则不会出现在输入框的档位选择器里。例：DeepSeek/OpenAI
+            选 max → 发送值 max；只支持 high 的模型就不要启用 xhigh/max。
+          </p>
+        </div>
+      ) : (
+        <p className="text-[10px] text-muted-foreground">
+          打开「推理」后可配置档位映射（不同模型支持的档位与发送值不同）。
+        </p>
+      )}
     </div>
   );
 }
