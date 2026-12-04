@@ -26,7 +26,9 @@ export function readBrowserSettings(agentDir) {
       ...fallback,
       ...raw,
       enabled: raw.enabled !== false,
-      channel: ["builtin", "chrome", "msedge", "auto"].includes(raw.channel) ? raw.channel : "builtin",
+      // v0.5.x 早期版本把 auto（外部 Chrome→Edge）写成默认；v0.5.1 起内置浏览器
+      // 才是默认，旧值统一迁到 builtin，否则升级后还在偷偷拉起外部 Chrome。
+      channel: normalizeChannel(raw.channel),
       headless: Boolean(raw.headless),
       ignoreHttps: Boolean(raw.ignoreHttps),
       profileDir: path.resolve(raw.profileDir || fallback.profileDir),
@@ -36,10 +38,15 @@ export function readBrowserSettings(agentDir) {
   }
 }
 
+function normalizeChannel(channel) {
+  if (channel === "chrome" || channel === "msedge") return channel;
+  return "builtin";
+}
+
 export function saveBrowserSettings(agentDir, patch) {
   const current = readBrowserSettings(agentDir);
   const next = { ...current, ...(patch ?? {}) };
-  if (!["builtin", "chrome", "msedge", "auto"].includes(next.channel)) next.channel = "builtin";
+  next.channel = normalizeChannel(next.channel);
   next.enabled = next.enabled !== false;
   next.headless = Boolean(next.headless);
   next.ignoreHttps = Boolean(next.ignoreHttps);

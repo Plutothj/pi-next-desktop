@@ -4,6 +4,7 @@ import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
 import { defaultRehypePlugins } from "streamdown";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import { stripAttachmentBlocks, stripDirective, stripImageNotes, stripSkillBlock } from "@/lib/promptPrefixes";
+import { copyText } from "@/lib/clipboard";
 import { workerCodeHighlighter } from "@/lib/highlight-plugin";
 import {
   BrainIcon,
@@ -90,11 +91,14 @@ function ToolRow({
   exec,
   result,
   streaming,
+  source,
 }: {
   block: Extract<ContentBlock, { type: "toolCall" }>;
   exec?: ToolExec;
   result?: PiMessage;
   streaming?: boolean;
+  // 提供该工具的扩展文件（desktop-health 快照）；内置工具为空
+  source?: string;
 }) {
   const [open, setOpen] = useState(false);
   const args = (block.arguments ?? exec?.args ?? {}) as Record<string, unknown>;
@@ -121,6 +125,14 @@ function ToolRow({
       >
         <Icon className="size-3.5 shrink-0" />
         <span className="shrink-0 font-medium text-foreground/80">{block.name}</span>
+        {source ? (
+          <span
+            className="shrink-0 rounded bg-muted px-1 text-[9px] text-muted-foreground/80"
+            title={`来自扩展 ${source}`}
+          >
+            {source}
+          </span>
+        ) : null}
         {preview ? (
           <span className="min-w-0 flex-1 truncate font-mono">{preview}</span>
         ) : (
@@ -251,6 +263,7 @@ function Block({
   streaming,
   thinkingLive,
   last,
+  source,
 }: {
   block: ContentBlock;
   exec?: ToolExec;
@@ -260,6 +273,7 @@ function Block({
   // 否则回合里每条思考都会跟着新 delta 一起弹开再一起收回去。
   thinkingLive?: boolean;
   last?: boolean;
+  source?: string;
 }) {
   // hook 必须无条件调用（block 类型可能从 text 变成 toolCall）
   const liveText = Boolean(last && streaming);
@@ -269,7 +283,7 @@ function Block({
     return <ThinkingRow block={block} streaming={thinkingLive} />;
   }
   if (block.type === "toolCall") {
-    return <ToolRow block={block} exec={exec} result={result} streaming={streaming} />;
+    return <ToolRow block={block} exec={exec} result={result} source={source} streaming={streaming} />;
   }
   if (block.type === "text") {
     if (!block.text.trim()) return null;
@@ -465,6 +479,7 @@ const AssistantMessage = memo(
     if (prev.blocks !== next.blocks || prev.streaming !== next.streaming) return false;
     if (prev.durationMs !== next.durationMs) return false;
     if (prev.onFork !== next.onFork) return false;
+    if (prev.sources !== next.sources) return false;
     for (const block of next.blocks) {
       if (block.type !== "toolCall") continue;
       if (prev.tools[block.id] !== next.tools[block.id]) return false;
@@ -484,6 +499,7 @@ function AssistantMessageBase({
   durationMs,
   startedAt,
   active,
+  sources,
 }: {
   message?: PiMessage;
   blocks: ContentBlock[];
@@ -497,6 +513,8 @@ function AssistantMessageBase({
   startedAt?: number;
   // 回合仍在进行（chat 级 isStreaming）：工作过程保持展开，结束后才折叠
   active?: boolean;
+  // 工具名 → 扩展来源（desktop-health 快照）
+  sources?: Record<string, string>;
 }) {
   const text = stripImageNotes(
     blocks
@@ -577,6 +595,7 @@ function AssistantMessageBase({
                 streaming={streaming}
                 thinkingLive={streaming && block === blocks[blocks.length - 1]}
                 last={i === workBlocks.length - 1}
+                source={block.type === "toolCall" ? sources?.[block.name] : undefined}
               />
             ))
           : null}
@@ -641,13 +660,20 @@ function ZoomImage({ src, className }: { src: string; className?: string }) {
 }
 
 function CopyAction({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    const ok = await copyText(text);
+    if (!ok) return;
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
   return (
     <MessageAction
       label="复制"
-      tooltip="复制"
-      onClick={() => navigator.clipboard.writeText(text)}
+      tooltip={copied ? "已复制" : "复制"}
+      onClick={() => void copy()}
     >
-      <CopyIcon className="size-4" />
+      {copied ? <CheckIcon className="size-4" /> : <CopyIcon className="size-4" />}
     </MessageAction>
   );
 }
@@ -714,6 +740,7 @@ export function Transcript(props: {
   turnChanges?: TurnChange[];
   onFork?: (message: PiMessage) => void;
   onUndoChange?: (record: TurnChange) => Promise<{ ok: boolean; error?: string } | null>;
+  sources?: Record<string, string>;
 }) {
   const saved = props.sessionKey ? scrollCache.get(props.sessionKey) : undefined;
   const restore = Boolean(saved && !saved.atBottom);
@@ -738,6 +765,7 @@ function TranscriptBody({
   onFork,
   onUndoChange,
   restore,
+  sources,
 }: {
   messages: PiMessage[];
   streaming: ContentBlock[] | null;
@@ -750,6 +778,7 @@ function TranscriptBody({
   onFork?: (message: PiMessage) => void;
   onUndoChange?: (record: TurnChange) => Promise<{ ok: boolean; error?: string } | null>;
   restore?: ScrollSnapshot;
+  sources?: Record<string, string>;
 }) {
   const resolveAttachments = useSavedAttachments(cwd);
   const { scrollRef } = useStickToBottomContext();
@@ -866,6 +895,7 @@ function TranscriptBody({
             message={row.message}
             onFork={onFork}
             results={results}
+            sources={sources}
             startedAt={row.liveTail ? row.startedAt : undefined}
             streaming={row.atTail && Boolean(streaming)}
             tools={tools}
@@ -889,6 +919,7 @@ function TranscriptBody({
             active
             blocks={streaming ?? []}
             results={results}
+            sources={sources}
             startedAt={row.startedAt}
             streaming
             tools={tools}
@@ -1047,6 +1078,7 @@ export function Chat(props: {
       loading={state.loadingSession}
       messages={state.messages}
       sessionKey={state.sessionFile}
+      sources={state.extensionSources}
       turnChanges={state.turnChanges}
       onFork={onFork}
       onUndoChange={onUndoChange}

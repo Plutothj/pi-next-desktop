@@ -376,6 +376,67 @@ async function main() {
     await waitForExpr(`document.body.textContent.includes('当前版本')`, 10_000, "about panel");
   });
 
+  // 5a. 扩展可见性：健康快照能证明扩展/工具真的加载了；/plugin 打开扩展页；
+  //     extension_error 走真实事件通路显示在聊天顶部与错误列表。
+  await check("扩展可见性（健康快照 + /plugin + 错误提示）", async () => {
+    const health = JSON.parse(
+      await evaluate(
+        `window.pi.extensions.status().then((s) => JSON.stringify(s.health))`,
+      ),
+    );
+    if (!health?.tools?.length) throw new Error(`没有健康快照: ${JSON.stringify(health)}`);
+    const sources = new Map(health.tools.map((t) => [t.name, String(t.source ?? "")]));
+    const expect = [
+      ["grep", null],
+      ["find", null],
+      ["ls", null],
+      ["TodoWrite", "todo.ts"],
+      ["EnterPlanMode", "plan-mode.ts"],
+      ["table", "table.ts"],
+      ["browser_navigate", "browser-control.ts"],
+    ];
+    for (const [name, file] of expect) {
+      if (!sources.has(name)) throw new Error(`工具 ${name} 未注册: ${JSON.stringify([...sources.keys()])}`);
+      if (file && !sources.get(name).replace(/\\/g, "/").endsWith(file)) {
+        throw new Error(`工具 ${name} 来源异常: ${sources.get(name)}`);
+      }
+    }
+    // 关设置 → /plugin 打开扩展页
+    await evaluate(
+      `[...document.querySelectorAll('button')].find((b) => b.textContent.includes('返回工作区'))?.click()`,
+    );
+    await sleep(300);
+    await evaluate(`window.__piSubmit({ text: "/plugin", files: [] })`);
+    await waitForExpr(
+      `document.body.textContent.includes('加载自检') && document.body.textContent.includes('desktop-health.ts')`,
+      10_000,
+      "扩展设置页",
+    );
+    if (!(await evaluate(`document.body.textContent.includes('模型可用的工具')`))) {
+      throw new Error("扩展页没有工具列表");
+    }
+    // 注入扩展错误 → 扩展页刷新后能看到；关掉设置后聊天顶部有提示条
+    await evaluate(
+      `window.pi.extensions.debugError({ extensionPath: "e2e-ext.ts", event: "e2e", error: "e2e extension boom" })`,
+    );
+    await evaluate(`(() => {
+      const dialog = document.querySelector('[data-slot="dialog-content"]');
+      const btn = [...(dialog?.querySelectorAll('button') ?? [])].find((b) => b.textContent.trim() === '刷新');
+      btn?.click();
+    })()`);
+    await waitForExpr(`document.body.textContent.includes('e2e extension boom')`, 5_000, "扩展错误列表");
+    await evaluate(`document.querySelector('[data-slot="dialog-content"] [data-slot="dialog-close"]')?.click()`);
+    await waitForExpr(
+      `document.body.textContent.includes('e2e-ext.ts') && document.body.textContent.includes('e2e extension boom')`,
+      5_000,
+      "聊天顶部扩展错误提示",
+    );
+    await evaluate(`window.pi.extensions.clearErrors()`);
+    await evaluate(
+      `document.querySelector('button[title="清除提示"]')?.click()`,
+    );
+  });
+
   // 5b. AI 内置浏览器：主进程 CDP 驱动右侧 webview（可信点击/输入/截图）
   await check("AI 内置浏览器（CDP）", async () => {
     // 关掉设置弹窗，让右侧面板可见
@@ -828,11 +889,24 @@ const answer: number = 42; // 高亮测试
         undone: false,
       })})`,
     );
+    // 卡片是追加到末尾的新行：注入后再贴一次底，避免虚拟列表把新行留在
+    // 可视区外（测试里没有真实用户滚动触发的 stick-to-bottom 跟随）
+    await evaluate(
+      `(() => {
+        let el = document.querySelector('[data-chat-node]');
+        while (el) {
+          const style = getComputedStyle(el);
+          if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && el.scrollHeight > el.clientHeight) break;
+          el = el.parentElement;
+        }
+        if (el) el.scrollTop = el.scrollHeight;
+      })()`,
+    );
     try {
       await waitForExpr(`Boolean(document.querySelector('[data-turn-changes-card]'))`, 10_000, "turn changes card");
     } catch (err) {
       const dbg = await evaluate(
-        `JSON.stringify({ debugRes: ${JSON.stringify(debugRes)}, file: window.__pi.sessionFile, changes: window.__pi.turnChanges, rows: document.querySelectorAll('[data-chat-node]').length, text: document.body.innerText.slice(-200) })`,
+        `JSON.stringify({ debugRes: ${JSON.stringify(debugRes)}, file: window.__pi.sessionFile, changes: window.__pi.turnChanges, rows: document.querySelectorAll('[data-chat-node]').length, keys: [...document.querySelectorAll('[data-chat-node]')].map(n => n.getAttribute('data-chat-node')), scroller: (() => { let el = document.querySelector('[data-chat-node]'); while (el) { const st = getComputedStyle(el); if ((st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight) break; el = el.parentElement; } return el ? { top: el.scrollTop, h: el.scrollHeight, c: el.clientHeight } : null; })(), logs: [...document.querySelectorAll('[role="log"]')].map((el) => ({ top: el.scrollTop, h: el.scrollHeight, c: el.clientHeight, overflow: getComputedStyle(el).overflow })), transforms: [...document.querySelectorAll('[data-chat-node]')].slice(0, 3).map((n) => n.style.transform), text: document.body.innerText.slice(-200) })`,
       );
       throw new Error(`${err.message}; ${dbg}`);
     }

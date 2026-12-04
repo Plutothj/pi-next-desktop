@@ -1,7 +1,25 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  AlertTriangleIcon,
+  CheckCircle2Icon,
+  Loader2Icon,
+  RefreshCwIcon,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import type { CfgSnapshot } from "@/lib/pi";
+import type { CfgSnapshot, ExtensionStatus } from "@/lib/pi";
 import { Section } from "./shared";
+
+const baseName = (file: string) => file.split(/[\\/]/).filter(Boolean).pop() ?? file;
+
+const relTime = (at?: number) => {
+  if (!at) return "未知";
+  const diff = Date.now() - at;
+  if (diff < 60_000) return `${Math.max(1, Math.round(diff / 1000))} 秒前`;
+  if (diff < 3_600_000) return `${Math.round(diff / 60_000)} 分钟前`;
+  return new Date(at).toLocaleString();
+};
 
 // extracted from settings-dialog.tsx
 export function ExtensionsPanel({
@@ -13,6 +31,19 @@ export function ExtensionsPanel({
 }) {
   const entries = Array.isArray(cfg.settings.extensions) ? (cfg.settings.extensions as string[]) : [];
   const builtin = ["builtin:mcp", "builtin:llama.cpp", "builtin:codemode", "builtin:tool-search"];
+  const [status, setStatus] = useState<ExtensionStatus | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    const next = await window.pi.extensions.status().catch(() => null);
+    setStatus(next);
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   const toggle = (name: string, enabled: boolean) => {
     const rest = entries.filter((entry) => entry !== `-${name}` && entry !== `+${name}`);
@@ -20,8 +51,161 @@ export function ExtensionsPanel({
     window.pi.cfg.setSetting({ extensions: next }).then((r) => onApply(r ?? { ok: true }));
   };
 
+  // 健康快照里的工具/命令按来源文件分组，用来判断目录扩展到底有没有注册东西
+  const bySource = useMemo(() => {
+    const map = new Map<string, { tools: string[]; commands: string[] }>();
+    const push = (source: string | null | undefined, kind: "tools" | "commands", name: string) => {
+      if (!source) return;
+      const entry = map.get(source) ?? { tools: [], commands: [] };
+      entry[kind].push(name);
+      map.set(source, entry);
+    };
+    for (const tool of status?.health?.tools ?? []) push(tool.source, "tools", tool.name);
+    for (const command of status?.health?.commands ?? []) push(command.source, "commands", command.name);
+    return map;
+  }, [status]);
+
+  const activeTools = new Set(status?.health?.activeTools ?? []);
+  const pkgs = cfg.packages.filter((p) => p.resources.extensions > 0 || p.installed);
+  const extLogs = status?.logs.filter((line) =>
+    /extension|plan-mode|desktop-health|browser-ext|pi-stderr/i.test(line),
+  );
+
   return (
     <div className="space-y-8">
+      <Section
+        hint="desktop-health 扩展在会话启动/回合结束时写入的快照：这里能看到 pi 实际注册了哪些工具与命令、分别来自哪个扩展。"
+        title="加载自检"
+      >
+        <div className="rounded-xl border bg-card/40 px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            {status?.health?.error ? (
+              <AlertTriangleIcon className="size-4 shrink-0 text-amber-500" />
+            ) : (
+              <CheckCircle2Icon className="size-4 shrink-0 text-emerald-500" />
+            )}
+            <span className="min-w-0 flex-1 text-sm">
+              {status?.health
+                ? status.health.error
+                  ? "健康快照写入失败"
+                  : `已注册 ${status.health.tools?.length ?? 0} 个工具 · ${status.health.commands?.length ?? 0} 个命令`
+                : "还没有健康快照（新会话启动后生成）"}
+            </span>
+            <Button
+              className="h-7 shrink-0 px-2 text-[11px]"
+              disabled={loading}
+              onClick={() => void load()}
+              size="sm"
+              variant="ghost"
+            >
+              {loading ? (
+                <Loader2Icon className="mr-1 size-3 animate-spin" />
+              ) : (
+                <RefreshCwIcon className="mr-1 size-3" />
+              )}
+              刷新
+            </Button>
+          </div>
+          {status?.health ? (
+            <div className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
+              <p>
+                更新于 {relTime(status.health.updatedAt)}
+                {status.health.sessionFile ? ` · 会话 ${baseName(status.health.sessionFile)}` : ""}
+              </p>
+              {status.health.error ? <p className="text-destructive">{status.health.error}</p> : null}
+            </div>
+          ) : null}
+        </div>
+
+        {status?.health?.tools?.length ? (
+          <div className="space-y-2 rounded-xl border bg-card/40 px-5 py-3.5">
+            <p className="text-xs font-medium">模型可用的工具</p>
+            <div className="flex flex-wrap gap-1.5">
+              {status.health.tools.map((tool) => (
+                <span
+                  className="flex items-center gap-1 rounded-md border bg-background/60 px-1.5 py-0.5 font-mono text-[10px]"
+                  key={tool.name}
+                  title={`来源：${tool.source ?? "未知"}`}
+                >
+                  {activeTools.has(tool.name) ? (
+                    <span className="size-1.5 rounded-full bg-emerald-500" />
+                  ) : (
+                    <span className="size-1.5 rounded-full bg-muted-foreground/40" />
+                  )}
+                  {tool.name}
+                </span>
+              ))}
+            </div>
+            <p className="text-[10px] text-muted-foreground">
+              绿点 = 当前会话激活；灰点 = 已注册但未启用。
+            </p>
+          </div>
+        ) : null}
+      </Section>
+
+      <Section
+        hint="<AGENT_DIR>/extensions 下由应用安装或你手动放入的扩展文件/目录。"
+        title="目录扩展"
+      >
+        {!status ? (
+          <p className="text-xs text-muted-foreground">读取中…</p>
+        ) : status.files.length === 0 ? (
+          <p className="text-xs text-muted-foreground">扩展目录为空。</p>
+        ) : (
+          status.files.map((file) => {
+            const entry = bySource.get(file.path) ?? bySource.get(file.path.replace(/[\\/]/g, "/"));
+            const count = (entry?.tools.length ?? 0) + (entry?.commands.length ?? 0);
+            return (
+              <div className="flex items-center gap-4 rounded-xl border bg-card/40 px-5 py-3.5" key={file.path}>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm">{baseName(file.name)}</p>
+                  <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground" title={file.path}>
+                    {file.path}
+                  </p>
+                </div>
+                <div className="shrink-0 text-right">
+                  <Badge variant={count > 0 ? "secondary" : "outline"}>
+                    {count > 0 ? `已注册 ${count} 项` : "未注册工具/命令"}
+                  </Badge>
+                  <p className="mt-1 text-[10px] text-muted-foreground">
+                    {file.dir ? "目录" : `${Math.max(1, Math.round((file.bytes ?? 0) / 1024))} KB`} ·{" "}
+                    {relTime(file.mtime)}
+                  </p>
+                </div>
+              </div>
+            );
+          })
+        )}
+        <p className="text-[10px] text-muted-foreground">
+          「未注册工具/命令」不一定是坏事：只监听事件、提供 skill/prompt 或注入状态的扩展不会注册工具。
+          只要上面的健康快照在更新，说明扩展加载流程正常。
+        </p>
+      </Section>
+
+      <Section hint="settings.json 的 packages（npm 包/本地路径）。包里的扩展会注册到上方工具列表。" title="已安装包">
+        {pkgs.length === 0 ? (
+          <p className="text-xs text-muted-foreground">没有安装任何扩展包。</p>
+        ) : (
+          pkgs.map((pkg) => (
+            <div className="flex items-center gap-4 rounded-xl border bg-card/40 px-5 py-3.5" key={pkg.source}>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm">{pkg.name || pkg.source}</p>
+                <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">{pkg.source}</p>
+              </div>
+              <div className="shrink-0 text-right">
+                <Badge variant={pkg.installed ? "secondary" : "destructive"}>
+                  {pkg.installed ? (pkg.disabled.extensions ? "扩展已禁用" : "已安装") : "未安装"}
+                </Badge>
+                <p className="mt-1 text-[10px] text-muted-foreground">
+                  {pkg.resources.extensions} 个扩展 · {pkg.resources.skills} 个技能
+                  {pkg.version ? ` · v${pkg.version}` : ""}
+                </p>
+              </div>
+            </div>
+          ))
+        )}
+      </Section>
+
       <Section hint="pi 内置扩展，全部默认加载。" title="内置扩展">
         {builtin.map((name) => (
           <div className="flex items-center gap-4 rounded-xl border bg-card/40 px-5 py-3.5" key={name}>
@@ -51,7 +235,59 @@ export function ExtensionsPanel({
             ))
         )}
       </Section>
+
+      <Section
+        hint="扩展 handler 抛出的错误（含后台会话）。出现错误不代表扩展没加载，但对应功能可能不完整。"
+        title="运行期错误"
+      >
+        {status?.errors.length ? (
+          <>
+            <div className="flex justify-end">
+              <Button
+                className="h-7 px-2 text-[11px]"
+                onClick={() => {
+                  void window.pi.extensions.clearErrors().then(load);
+                }}
+                size="sm"
+                variant="ghost"
+              >
+                清空记录
+              </Button>
+            </div>
+            {status.errors.slice(0, 30).map((err, i) => (
+              <div
+                className="rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-2.5 text-xs"
+                key={`${err.at}-${i}`}
+              >
+                <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                  <span>{new Date(err.at).toLocaleTimeString()}</span>
+                  <span className="truncate font-mono">{baseName(err.extensionPath ?? "")}</span>
+                  <span>{err.event}</span>
+                </div>
+                <p className="mt-1 break-words text-destructive">{err.error}</p>
+              </div>
+            ))}
+          </>
+        ) : (
+          <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <CheckCircle2Icon className="size-3.5 text-emerald-500" />
+            没有记录到扩展运行期错误。
+          </p>
+        )}
+      </Section>
+
+      {extLogs?.length ? (
+        <Section hint="最近与扩展相关的 stderr / 启动日志，排查加载失败时看这里。" title="相关日志">
+          <details className="rounded-xl border bg-card/40 px-4 py-3 text-[11px]">
+            <summary className="cursor-pointer text-xs text-muted-foreground">
+              展开最近 {Math.min(extLogs.length, 20)} 条
+            </summary>
+            <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-muted-foreground">
+              {extLogs.slice(-20).join("\n")}
+            </pre>
+          </details>
+        </Section>
+      ) : null}
     </div>
   );
 }
-

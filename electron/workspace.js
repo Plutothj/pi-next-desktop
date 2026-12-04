@@ -51,7 +51,12 @@ const approvedFiles = new Set();
 function resolveReadTarget(root, file, abs) {
   if (typeof abs === "string" && abs) {
     const target = path.resolve(abs);
-    if (!approvedFiles.has(target)) return { error: "未授权的路径（请通过「打开文件」选择）" };
+    // 工作区内的绝对路径不需要额外授权（回合改动卡片、绝对路径 token 都会
+    // 传 abs）；只有工作区外的文件才必须由用户经「打开文件」显式放行。
+    const insideRoot = target === root || target.startsWith(root + path.sep);
+    if (!insideRoot && !approvedFiles.has(target)) {
+      return { error: "未授权的路径（请通过「打开文件」选择）" };
+    }
     return { target };
   }
   if (typeof file !== "string" || !file) return { error: "缺少文件路径" };
@@ -115,6 +120,10 @@ export function registerWorkspaceHandlers() {
     approvedFiles.add(abs);
     return { ok: true, path: abs, name: path.basename(abs) };
   });
+
+  // 渲染层收到用户点击（回合改动卡片「打开」、聊天附件 chip）时显式登记：
+  // 路径可能属于 git 仓库根而不是当前 cwd，工作区守卫覆盖不到。
+  safeHandle("files:approve", (_e, absPath) => ({ ok: approvePreviewFile(absPath) }));
 
   // Preview only: refuse anything outside the workspace or over 1 MB.
   safeHandle("files:read", (_e, { cwd, file, abs } = {}) => {

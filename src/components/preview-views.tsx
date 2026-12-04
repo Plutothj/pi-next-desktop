@@ -8,6 +8,7 @@ import { GlobalWorkerOptions, getDocument } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 
 // AG Grid v33+：模块注册一次（全量 Community 包，桌面应用不差这点体积）
@@ -162,7 +163,7 @@ export function TableGrid({
         ) : null}
         <Button
           className="ml-auto h-6 px-1.5 text-[11px]"
-          onClick={() => void navigator.clipboard.writeText(current.current.map((r) => r.join(",")).join("\n"))}
+          onClick={() => void copyText(current.current.map((r) => r.join(",")).join("\n"))}
           size="sm"
           variant="ghost"
         >

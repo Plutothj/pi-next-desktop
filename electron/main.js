@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { app, BrowserWindow, dialog, Menu, nativeImage, shell, Tray } from "electron";
+import { app, BrowserWindow, clipboard, dialog, Menu, nativeImage, shell, Tray } from "electron";
 import { createAgentBoard } from "./agents.js";
 import { AGENT_DIR, APP_HOME, ensureAppHome } from "./app-home.js";
 import { parseAttachment } from "./attachments.js";
@@ -16,7 +16,7 @@ import { registerDiagHandlers } from "./diag.js";
 import { registerGitHandlers } from "./git.js";
 import { safeHandle } from "./ipc.js";
 import { optionalString, requireObject, requireString } from "./ipc-helpers.js";
-import { logLine, recordLine } from "./logs.js";
+import { logLine, recordLine, recentLogs } from "./logs.js";
 import {
   cliVersion,
   PI_BG_INSTRUCTIONS,
@@ -38,6 +38,7 @@ import { readSessionView, writeSessionView } from "./session-index.js";
 import { createTaskManager, installTermCli } from "./tasks.js";
 import { installHrSkills } from "./hr-skills.js";
 import { installPlanModeExtension } from "./plan-mode-extension.js";
+import { installHealthExtension } from "./extension-health.js";
 import { installTableExtension } from "./table-extension.js";
 import { installTodoExtension } from "./todo-extension.js";
 import { createBrowserControl } from "./browser-control.js";
@@ -56,7 +57,23 @@ import {
 
 let win = null;
 
+// 扩展运行期错误（handler 抛错等）：主进程留一份环形记录，设置 → 扩展
+// 里可以看到「哪个扩展在哪个事件上报了什么」，不用去翻 stderr。
+const extensionErrors = [];
+function recordExtensionError(record) {
+  extensionErrors.push({
+    at: Date.now(),
+    sessionFile: record.sessionFile ?? null,
+    extensionPath: String(record.extensionPath ?? ""),
+    event: String(record.event ?? ""),
+    error: String(record.error ?? ""),
+  });
+  if (extensionErrors.length > 100) extensionErrors.shift();
+  recordLine("extension-error", record.extensionPath, record.event, record.error);
+}
+
 function send(record) {
+  if (record?.type === "extension_error") recordExtensionError(record);
   if (win && !win.isDestroyed()) win.webContents.send("pi:event", record);
 }
 
@@ -144,6 +161,11 @@ const pool = createSessionPool({
       runtime.cli,
       "--mode",
       "rpc",
+      // pi 内置工具默认只有 read/bash/edit/write；用 + 修饰符在用户
+      // defaultTools 之上补上 grep/find/ls（对齐 ZCode 的增强 Find/Grep），
+      // 不覆盖用户在设置里做的其它增删。
+      "--tools",
+      "+grep,+find,+ls",
     ];
     if (probe.appendPrompt) argv.push("--append-system-prompt", PI_BG_INSTRUCTIONS);
     if (sessionFile && fs.existsSync(sessionFile)) argv.push("--session", sessionFile);
@@ -165,6 +187,7 @@ function piEnv(rt) {
     PI_DESKTOP_BROWSER_SOCK: browserControl.socketPath,
     PI_CODING_AGENT_DIR: AGENT_DIR,
     PI_MEMORY_DIR: path.join(AGENT_DIR, "memory"),
+    PI_DESKTOP_HEALTH_FILE: path.join(AGENT_DIR, "extension-health.json"),
     ...(rt.installRoot ? { PI_MANAGED_INSTALL_ROOT: rt.installRoot } : {}),
   };
 }
@@ -730,8 +753,10 @@ safeHandle("pi:unobserveSession", (_e, { sessionFile } = {}) => {
   return { ok: pool.observe(file, false) };
 });
 
-// 计划模式：状态存在会话文件旁边的 sidecar（扩展每次 tool_call 读它做拦截），
-// 所以 UI 开关和模型主动 EnterPlanMode 共用一份事实，重启也不丢。
+// 权限模式：状态存在会话文件旁边的 sidecar（扩展每次 tool_call 读它做拦截），
+// 所以 UI 切换与模型主动 EnterPlanMode 共用一份事实，重启也不丢。
+// 文件沿用历史名 .plan-mode.json；enabled 只是 mode === "plan" 的兼容投影。
+const AGENT_MODES = new Set(["plan", "ask", "auto", "full"]);
 function planFlagFile(sessionFile) {
   const resolved = path.resolve(sessionFile);
   const root = path.resolve(AGENT_DIR);
@@ -740,13 +765,65 @@ function planFlagFile(sessionFile) {
   return `${resolved}.plan-mode.json`;
 }
 
+function readModeState(file) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    const mode = AGENT_MODES.has(raw.mode) ? raw.mode : raw.enabled ? "plan" : "auto";
+    const prePlanMode = ["ask", "auto", "full"].includes(raw.prePlanMode) ? raw.prePlanMode : null;
+    return {
+      mode,
+      prePlanMode,
+      autoApprove: Boolean(raw.autoApprove),
+      chain: Boolean(raw.chain),
+    };
+  } catch {
+    return { mode: "auto", prePlanMode: null, autoApprove: false, chain: false };
+  }
+}
+
+function writeModeState(file, state) {
+  const plan = state.mode === "plan";
+  fs.writeFileSync(
+    file,
+    `${JSON.stringify(
+      {
+        mode: state.mode,
+        prePlanMode: plan ? (state.prePlanMode ?? null) : null,
+        enabled: plan,
+        autoApprove: plan && Boolean(state.autoApprove),
+        chain: plan && Boolean(state.chain),
+        updatedAt: Date.now(),
+      },
+      null,
+      2,
+    )}\n`,
+  );
+}
+
 safeHandle("pi:getPlanMode", (_e, { sessionFile } = {}) => {
   const file = planFlagFile(requireString(sessionFile, "sessionFile"));
-  if (!file) return { enabled: false };
+  if (!file) return { enabled: false, mode: "auto", prePlanMode: null };
+  const state = readModeState(file);
+  return { enabled: state.mode === "plan", mode: state.mode, prePlanMode: state.prePlanMode };
+});
+
+// 切换协作模式（plan / ask / auto / full）。进入 plan 时记住原模式，
+// 手动离开 plan 时清掉"返回目标"；扩展侧每次 tool_call 实时读文件。
+safeHandle("pi:setAgentMode", (_e, { sessionFile, mode } = {}) => {
+  const file = planFlagFile(requireString(sessionFile, "sessionFile"));
+  if (!file) return { ok: false, error: "无效会话路径" };
+  const nextMode = requireString(mode, "mode");
+  if (!AGENT_MODES.has(nextMode)) return { ok: false, error: `未知模式: ${nextMode}` };
   try {
-    return { enabled: Boolean(JSON.parse(fs.readFileSync(file, "utf8")).enabled) };
-  } catch {
-    return { enabled: false };
+    const current = readModeState(file);
+    const next = { mode: nextMode, prePlanMode: null, autoApprove: false, chain: false };
+    if (nextMode === "plan" && current.mode !== "plan") {
+      next.prePlanMode = current.mode;
+    }
+    writeModeState(file, next);
+    return { ok: true, mode: next.mode };
+  } catch (err) {
+    return { ok: false, error: err.message };
   }
 });
 
@@ -755,20 +832,23 @@ safeHandle("pi:setPlanMode", (_e, { sessionFile, enabled, autoApprove, chain } =
   if (!file) return { ok: false, error: "无效会话路径" };
   try {
     const on = Boolean(enabled);
-    fs.writeFileSync(
-      file,
-      `${JSON.stringify(
-        {
-          enabled: on,
-          autoApprove: on ? Boolean(autoApprove) : false,
-          chain: on ? Boolean(chain) : false,
-          updatedAt: Date.now(),
-        },
-        null,
-        2,
-      )}\n`,
-    );
-    return { ok: true, enabled: on };
+    const current = readModeState(file);
+    const next = on
+      ? {
+          mode: "plan",
+          prePlanMode: current.mode === "plan" ? current.prePlanMode : current.mode,
+          autoApprove: Boolean(autoApprove),
+          chain: Boolean(chain),
+        }
+      : {
+          // 离开计划模式回到进入前的模式（默认自主模式）
+          mode: current.prePlanMode ?? "auto",
+          prePlanMode: null,
+          autoApprove: false,
+          chain: false,
+        };
+    writeModeState(file, next);
+    return { ok: true, enabled: next.mode === "plan", mode: next.mode };
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -943,9 +1023,62 @@ safeHandle("pi:reveal", (_e, target) => {
   return shell.openPath(target);
 });
 
+// 扩展自检：已加载扩展没有直接 RPC，靠 desktop-health 扩展写出的快照
+// （工具/命令 + sourceInfo）+ 扩展运行期错误 + 目录里实际存在的扩展文件。
+safeHandle("extensions:status", () => {
+  let health = null;
+  try {
+    health = JSON.parse(fs.readFileSync(path.join(AGENT_DIR, "extension-health.json"), "utf8"));
+  } catch {}
+  const dir = path.join(AGENT_DIR, "extensions");
+  let files = [];
+  try {
+    files = fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.name !== "node_modules" && !entry.name.startsWith("."))
+      .map((entry) => {
+        const full = path.join(dir, entry.name);
+        try {
+          const stat = fs.statSync(full);
+          return {
+            name: entry.name,
+            path: full,
+            dir: entry.isDirectory(),
+            bytes: entry.isDirectory() ? null : stat.size,
+            mtime: stat.mtimeMs,
+          };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+  } catch {}
+  return {
+    health,
+    files,
+    errors: extensionErrors.slice().reverse(),
+    logs: recentLogs().slice(-60),
+  };
+});
+
+safeHandle("extensions:clearErrors", () => {
+  extensionErrors.length = 0;
+  return { ok: true };
+});
+
 // 聊天正文里的 URL token：只允许 http(s)，交给系统浏览器
 safeHandle("pi:openExternal", (_e, { url } = {}) => {
   openExternal(requireString(url, "url"));
+  return { ok: true };
+});
+
+// 复制统一走主进程：窗口失焦时渲染层的 navigator.clipboard.writeText 会抛
+// NotAllowedError（Streamdown 自带的复制按钮会静默失败），Electron 的
+// clipboard 模块没有这个限制。
+safeHandle("pi:copyText", (_e, { text } = {}) => {
+  if (typeof text !== "string") throw new Error("text 必须是字符串");
+  clipboard.writeText(text);
   return { ok: true };
 });
 
@@ -1021,6 +1154,19 @@ if (process.env.PI_DEBUG) {
   // 供验证"退出时回写"类逻辑；硬杀不会给主进程跑退出钩子的机会。
   // 调试/测试：把某个绝对路径登记进预览白名单（等价于用户在文件选择器里选中）
   safeHandle("files:debugApprove", (_e, absPath) => ({ ok: approvePreviewFile(absPath) }));
+
+  // 调试/测试：注入一条扩展运行期错误（走真实事件通路：主进程环形记录 +
+  // 渲染层提示条 + 设置 → 扩展 列表）
+  safeHandle("extensions:debugError", (_e, payload = {}) => {
+    send({
+      type: "extension_error",
+      extensionPath: String(payload.extensionPath ?? "debug-extension.ts"),
+      event: String(payload.event ?? "debug"),
+      error: String(payload.error ?? "debug extension error"),
+      sessionFile: activeSession,
+    });
+    return { ok: true };
+  });
 
   safeHandle("pi:debugQuit", () => {
     setImmediate(() => app.quit());
@@ -1174,6 +1320,8 @@ app.whenReady().then(() => {
   installTodoExtension(AGENT_DIR);
   // 计划模式扩展：EnterPlanMode / ExitPlanMode 工具 + 只读工具闸门 + plan 文档
   installPlanModeExtension(AGENT_DIR);
+  // 扩展健康快照：把已注册工具/命令及来源写进 extension-health.json
+  installHealthExtension(AGENT_DIR);
   // 内置远程模块（pi-mobile）：手机扫码 / 网页端远程控制所有会话
   installPiMobileExtension(AGENT_DIR, path.join(import.meta.dirname, ".."));
   // 表格工具扩展：让模型能读写带公式的 xlsx（SheetJS 随应用分发给扩展目录）

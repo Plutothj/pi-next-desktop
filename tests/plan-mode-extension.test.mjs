@@ -161,6 +161,66 @@ test("plan-mode 扩展：autoApprove 跳过审批且不关闭计划模式（双�
   fs.rmSync(cwd, { recursive: true, force: true });
 });
 
+test("权限模式：默认自主、变更前确认、完全访问与危险命令", async () => {
+  const { factory, dir } = await loadExtension();
+  const pi = makePi();
+  factory(pi);
+  const gate = pi.handlers.get("tool_call");
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "mode-cwd-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "mode-out-"));
+  const sessionFile = path.join(cwd, "session.jsonl");
+  const setMode = (mode) =>
+    fs.writeFileSync(`${sessionFile}.plan-mode.json`, JSON.stringify({ mode }), "utf8");
+
+  // 默认自主模式：工作区内编辑放行，危险命令询问，普通命令放行
+  const ctx = makeCtx({ sessionFile, cwd });
+  assert.equal(await gate({ toolName: "write", input: { path: "a.txt" } }, ctx), undefined);
+  await gate({ toolName: "write", input: { path: path.join(outside, "a.txt") } }, ctx);
+  assert.ok(
+    ctx.calls.some((c) => c.kind === "confirm" && /修改文件/.test(c.title)),
+    "自主模式下工作区外写入要先询问",
+  );
+  // 上面 makeCtx.confirm 默认 true，所以询问被放行；用 false 的 ctx 验证会被拦
+  const denyCtx = makeCtx({ sessionFile, cwd, confirmResult: false });
+  const outsideDenied = await gate(
+    { toolName: "write", input: { path: path.join(outside, "a.txt") } },
+    denyCtx,
+  );
+  assert.equal(outsideDenied.block, true);
+  assert.match(outsideDenied.reason, /denied/);
+  const riskyDenied = await gate({ toolName: "bash", input: { command: "rm -rf /tmp/x" } }, denyCtx);
+  assert.equal(riskyDenied.block, true);
+  assert.equal(await gate({ toolName: "bash", input: { command: "npm test" } }, denyCtx), undefined);
+  assert.equal(await gate({ toolName: "browser_click", input: {} }, denyCtx), undefined);
+
+  // 变更前确认：写文件/命令/未知工具都问；只读与浏览器操作放行
+  setMode("ask");
+  assert.equal(await gate({ toolName: "read", input: {} }, ctx), undefined);
+  const askWrite = makeCtx({ sessionFile, cwd, confirmResult: false });
+  assert.equal((await gate({ toolName: "write", input: { path: "a.txt" } }, askWrite)).block, true);
+  assert.equal((await gate({ toolName: "bash", input: { command: "ls" } }, askWrite)).block, true);
+  assert.equal((await gate({ toolName: "some_mcp_tool", input: {} }, askWrite)).block, true);
+  assert.equal(await gate({ toolName: "browser_click", input: {} }, askWrite), undefined);
+
+  // 完全访问：一律放行
+  setMode("full");
+  assert.equal(await gate({ toolName: "bash", input: { command: "rm -rf /tmp/x" } }, askWrite), undefined);
+
+  // 计划模式恢复：从 ask 进 plan，批准后回到 ask 而不是写死 auto
+  setMode("ask");
+  await pi.tools.get("EnterPlanMode").execute("t1", {}, null, null, ctx);
+  assert.equal(JSON.parse(fs.readFileSync(`${sessionFile}.plan-mode.json`, "utf8")).mode, "plan");
+  await pi.tools
+    .get("ExitPlanMode")
+    .execute("t2", { plan: "# 计划" }, null, null, makeCtx({ sessionFile, cwd, confirmResult: true }));
+  const restored = JSON.parse(fs.readFileSync(`${sessionFile}.plan-mode.json`, "utf8"));
+  assert.equal(restored.mode, "ask");
+
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(cwd, { recursive: true, force: true });
+  fs.rmSync(outside, { recursive: true, force: true });
+});
+
 test("plan-mode 扩展：系统提示只在计划模式注入", async () => {
   const { factory, dir } = await loadExtension();
   const pi = makePi();

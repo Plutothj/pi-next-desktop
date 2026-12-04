@@ -60,6 +60,13 @@ export type ToolExec = {
 
 export type QueueState = { steering: string[]; followUp: string[] };
 
+/** 协作/权限模式（对齐 ZCode）：plan=只读计划，ask=变更前确认，auto=自主，full=完全访问。 */
+export type AgentMode = "plan" | "ask" | "auto" | "full";
+
+/** pi 的思考档位全集；具体模型支持哪些由 get_available_thinking_levels 返回。 */
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+
 export type TurnFileChange = {
   path: string;
   additions: number;
@@ -345,6 +352,40 @@ export type CommandInfo = {
   sourceInfo?: { path?: string; scope?: string };
 };
 
+/** desktop-health 扩展写出的已注册工具/命令快照（设置 → 扩展 自检用）. */
+export type ExtensionHealth = {
+  updatedAt?: number;
+  sessionFile?: string | null;
+  cwd?: string | null;
+  error?: string;
+  tools?: { name: string; exposure?: string | null; source?: string | null }[];
+  activeTools?: string[];
+  commands?: { name: string; source?: string | null; kind?: string | null }[];
+};
+
+export type ExtensionFile = {
+  name: string;
+  path: string;
+  dir: boolean;
+  bytes?: number | null;
+  mtime: number;
+};
+
+export type ExtensionErrorEntry = {
+  at: number;
+  sessionFile?: string | null;
+  extensionPath?: string;
+  event?: string;
+  error?: string;
+};
+
+export type ExtensionStatus = {
+  health: ExtensionHealth | null;
+  files: ExtensionFile[];
+  errors: ExtensionErrorEntry[];
+  logs: string[];
+};
+
 // 并行 agent 任务板的卡片
 export type BoardAgent = {
   id: string;
@@ -435,14 +476,22 @@ export type PiBridge = {
     state: Record<string, unknown> | null;
     messages: PiMessage[];
   }>;
-  // 计划模式状态（会话文件旁的 sidecar，扩展侧每次 tool_call 实时读取）
-  getPlanMode: (sessionFile: string) => Promise<{ enabled: boolean }>;
+  // 协作模式状态（会话文件旁的 sidecar，扩展侧每次 tool_call 实时读取）
+  getPlanMode: (sessionFile: string) => Promise<{
+    enabled: boolean;
+    mode: AgentMode;
+    prePlanMode: AgentMode | null;
+  }>;
   setPlanMode: (
     sessionFile: string,
     enabled: boolean,
     autoApprove?: boolean,
     chain?: boolean,
-  ) => Promise<{ ok: boolean; enabled?: boolean; error?: string }>;
+  ) => Promise<{ ok: boolean; enabled?: boolean; mode?: AgentMode; error?: string }>;
+  setAgentMode: (
+    sessionFile: string,
+    mode: AgentMode,
+  ) => Promise<{ ok: boolean; mode?: AgentMode; error?: string }>;
   remoteTunnelStart: () => Promise<{ ok: boolean; url?: string; port?: number; error?: string }>;
   remoteTunnelStop: () => Promise<{ ok: boolean }>;
   send: (payload: Record<string, unknown>) => Promise<unknown>;
@@ -450,6 +499,7 @@ export type PiBridge = {
   reveal: (target: string) => Promise<void>;
   openExternal: (url: string) => Promise<{ ok: boolean }>;
   openLocalPath: (path: string) => Promise<{ ok: boolean; kind?: string; error?: string }>;
+  copyText: (text: string) => Promise<{ ok: boolean }>;
   getThinkingPrefs: () => Promise<Record<string, string>>;
   setThinkingPref: (payload: { provider: string; modelId: string; level: string }) => Promise<{ ok: boolean }>;
   showWindow: () => Promise<{ ok: boolean }>;
@@ -559,10 +609,25 @@ export type PiBridge = {
     add: (dir: string) => Promise<{ ok: boolean; error?: string }>;
     remove: (dir: string) => Promise<{ ok: boolean }>;
   };
+  trust: {
+    check: (dir: string) => Promise<{ trusted: boolean; known: boolean }>;
+    add: (dir: string) => Promise<{ ok: boolean; path?: string; error?: string }>;
+  };
+  extensions: {
+    status: () => Promise<ExtensionStatus>;
+    clearErrors: () => Promise<{ ok: boolean }>;
+    /** 仅 PI_DEBUG：注入一条扩展错误，验证提示条/错误列表. */
+    debugError?: (payload?: {
+      extensionPath?: string;
+      event?: string;
+      error?: string;
+    }) => Promise<{ ok: boolean }>;
+  };
   files: (cwd: string, query: string) => Promise<string[]>;
   tree: (cwd: string, dir?: string) => Promise<TreeEntry[]>;
   readFile: (cwd: string, file: string, abs?: string) => Promise<{ content?: string; size?: number; error?: string }>;
   pickPreview: () => Promise<{ ok: boolean; path?: string; name?: string; canceled?: boolean }>;
+  approvePreview: (abs: string) => Promise<{ ok: boolean }>;
   debugApproveFile?: (abs: string) => Promise<{ ok: boolean }>;
   saveAttachment: (payload: { name: string; dataBase64: string }) => Promise<{
     ok: boolean;

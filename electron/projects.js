@@ -8,6 +8,35 @@ import { logLine } from "./logs.js";
 
 export function registerProjectHandlers({ userDataDir, scanSessions }) {
   const projectsFile = path.join(userDataDir, "projects.json");
+  // 文件夹信任（对齐 ZCode 的「信任此文件夹吗？」）：用户亲手确认过的目录
+  // 才允许作为新项目打开。已有项目/会话目录视为已信任（升级不打扰）。
+  const trustedFile = path.join(userDataDir, "trusted-folders.json");
+
+  const canonical = (dir) => {
+    const resolved = path.resolve(dir);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+
+  const readTrusted = () => {
+    try {
+      const raw = JSON.parse(fs.readFileSync(trustedFile, "utf8"));
+      return Array.isArray(raw?.folders) ? raw.folders.filter((p) => typeof p === "string") : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const writeTrusted = (folders) => {
+    try {
+      fs.mkdirSync(path.dirname(trustedFile), { recursive: true });
+      fs.writeFileSync(
+        trustedFile,
+        JSON.stringify({ folders: [...new Set(folders)].slice(-200) }, null, 2),
+      );
+    } catch (err) {
+      logLine("projects", err);
+    }
+  };
 
   const readStore = () => {
     try {
@@ -90,5 +119,38 @@ export function registerProjectHandlers({ userDataDir, scanSessions }) {
     if (!store.removed.includes(dir)) store.removed.push(dir);
     writeStore(store);
     return { ok: true };
+  });
+
+  // 信任检查：known = 已在项目列表或已有会话（老用户升级后不重复询问）；
+  // trusted = 用户明确点过「信任此文件夹」。两者都没有时渲染层弹确认框。
+  safeHandle("trust:check", (_e, { dir } = {}) => {
+    if (typeof dir !== "string" || !dir) return { trusted: false, known: false };
+    const resolved = path.resolve(dir);
+    let isDir = false;
+    try {
+      isDir = fs.statSync(resolved).isDirectory();
+    } catch {
+      return { trusted: false, known: false };
+    }
+    const key = canonical(resolved);
+    const listed = readProjects().some((p) => canonical(p) === key);
+    const hasSession = scanSessions().some((session) => canonical(session.cwd) === key);
+    const trusted = readTrusted().some((p) => canonical(p) === key);
+    return { trusted, known: isDir && (listed || hasSession) };
+  });
+
+  safeHandle("trust:add", (_e, { dir } = {}) => {
+    if (typeof dir !== "string" || !dir) return { ok: false, error: "缺少文件夹路径" };
+    try {
+      const resolved = path.resolve(dir);
+      if (!fs.statSync(resolved).isDirectory()) return { ok: false, error: "目录不存在" };
+      const folders = readTrusted();
+      const key = canonical(resolved);
+      if (!folders.some((p) => canonical(p) === key)) folders.push(resolved);
+      writeTrusted(folders);
+      return { ok: true, path: resolved };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
   });
 }

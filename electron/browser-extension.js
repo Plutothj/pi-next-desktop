@@ -54,7 +54,8 @@ function readSettings(): Settings {
       ...fallback,
       ...raw,
       enabled: raw.enabled !== false,
-      channel: ["builtin", "chrome", "msedge", "auto"].includes(raw.channel) ? raw.channel : "builtin",
+      // 旧版本可能存了 auto（外部 Chrome→Edge）；内置浏览器才是现在的默认
+      channel: raw.channel === "chrome" || raw.channel === "msedge" ? raw.channel : "builtin",
       headless: Boolean(raw.headless),
       ignoreHttps: Boolean(raw.ignoreHttps),
       profileDir: String(raw.profileDir || fallback.profileDir),

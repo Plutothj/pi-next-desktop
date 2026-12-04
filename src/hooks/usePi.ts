@@ -1,18 +1,6 @@
 import type { FileUIPart } from "ai";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type {
-  CommandInfo,
-  ContentBlock,
-  ModelInfo,
-  PiMessage,
-  ProjectInfo,
-  QueueState,
-  RpcEvent,
-  SessionInfo,
-  ToolExec,
-  TurnChange,
-  UiDialogRequest,
-} from "@/lib/pi";
+import { THINKING_LEVELS, type CommandInfo, type ContentBlock, type ModelInfo, type PiMessage, type ProjectInfo, type QueueState, type RpcEvent, type SessionInfo, type ToolExec, type TurnChange, type UiDialogRequest } from "@/lib/pi";
 
 // Transcript windows render a few dozen turns; older tool entries can go.
 const TOOL_LIMIT = 400;
@@ -24,6 +12,34 @@ function trimTools(tools: Record<string, ToolExec>) {
   return Object.fromEntries(keep.map((id) => [id, tools[id]]));
 }
 
+/** pi 的 get_available_thinking_levels → 有效档位；解析失败按不支持思考处理. */
+function normalizeThinkingLevels(value: unknown): string[] {
+  const levels = (value as { levels?: unknown } | null)?.levels;
+  if (Array.isArray(levels)) {
+    const valid = levels.filter(
+      (level): level is string =>
+        typeof level === "string" && (THINKING_LEVELS as readonly string[]).includes(level),
+    );
+    if (valid.length) return valid;
+  }
+  return ["off"];
+}
+
+/** 与 pi 的 clampThinkingLevel 同规则：不支持时先往高档找，再往低档找. */
+function clampThinkingLevel(level: string, levels: string[]): string {
+  if (!levels.length) return level;
+  if (levels.includes(level)) return level;
+  const index = (THINKING_LEVELS as readonly string[]).indexOf(level);
+  if (index < 0) return levels[0];
+  for (let i = index + 1; i < THINKING_LEVELS.length; i += 1) {
+    if (levels.includes(THINKING_LEVELS[i])) return THINKING_LEVELS[i];
+  }
+  for (let i = index - 1; i >= 0; i -= 1) {
+    if (levels.includes(THINKING_LEVELS[i])) return THINKING_LEVELS[i];
+  }
+  return levels[0];
+}
+
 export type State = {
   status: "connecting" | "ready" | "error" | "exited";
   error?: string;
@@ -31,6 +47,17 @@ export type State = {
   model?: ModelInfo;
   models: ModelInfo[];
   thinkingLevel: string;
+  /** 当前模型支持的思考档位（pi get_available_thinking_levels，随模型变化）. */
+  thinkingLevels: string[];
+  /** 工具名 → 提供它的扩展（desktop-health 快照；内置工具不记）. */
+  extensionSources: Record<string, string>;
+  /** 当前会话最近一次扩展运行期错误（聊天顶部提示条）. */
+  extensionError?: {
+    extensionPath: string;
+    event: string;
+    error: string;
+    at: number;
+  } | null;
   isStreaming: boolean;
   messages: PiMessage[];
   streaming: ContentBlock[] | null;
@@ -65,6 +92,9 @@ export const initialState: State = {
   cwd: "",
   models: [],
   thinkingLevel: "off",
+  thinkingLevels: [...THINKING_LEVELS],
+  extensionSources: {},
+  extensionError: null,
   isStreaming: false,
   messages: [],
   streaming: null,
@@ -142,6 +172,30 @@ export function reduce(state: State, rec: RpcEvent): State {
       // 后台会话的轻量状态（完整事件不会转发到活动视图）
       if (!rec.sessionFile) return state;
       return withRunning(state, rec.sessionFile, Boolean(rec.isStreaming));
+    }
+    // pi 在 set_thinking_level / 切模型后会把**实际生效值**广播出来（可能被
+    // clamp，例如 max → high）。必须以它为准，否则 UI 会停在不存在的档位上。
+    case "thinking_level_changed": {
+      const level = (rec as { level?: unknown }).level;
+      return typeof level === "string" && level ? { ...state, thinkingLevel: level } : state;
+    }
+    // 模型也可能由扩展/内部链路切换；同步到 UI，避免模型与档位对不上
+    case "model_select": {
+      const model = (rec as { model?: ModelInfo }).model;
+      return model && typeof model === "object" ? { ...state, model } : state;
+    }
+    // 扩展 handler 报错：聊天顶部提示条 + 设置 → 扩展 里的错误列表（主进程侧）
+    case "extension_error": {
+      const error = (rec as { error?: unknown }).error;
+      return {
+        ...state,
+        extensionError: {
+          extensionPath: String((rec as { extensionPath?: unknown }).extensionPath ?? ""),
+          event: String((rec as { event?: unknown }).event ?? ""),
+          error: String(error ?? "未知错误"),
+          at: Date.now(),
+        },
+      };
     }
     case "message_start":
       if (rec.message?.role === "assistant") {
@@ -289,21 +343,62 @@ export function usePi() {
   // boot/切会话/切模型后按记忆注入。pi 的 settings.json 旁路写会被它
   // 的进程内存覆盖，所以不走那条路。直接走 window.pi.send（不依赖下方
   // 的 send 包装），可以定义在 boot 之前。
+  //
+  // **必须按模型支持的档位收敛**：pi 只把 off/minimal/low/medium/high 当作
+  // 通用档位，xhigh/max 仅当模型在 models.json 里显式声明 thinkingLevelMap
+  // 时才可用；不支持的档位会被 pi 静默 clamp（例如 max → high），旧 UI 却
+  // 一直显示 max，用户以为生效了。这里以 get_available_thinking_levels 为准。
   const applyThinkingPref = useCallback(
-    async (model: ModelInfo | undefined, current: string | undefined) => {
-      if (!model?.provider || !model?.id) return current ?? null;
+    async (
+      model: ModelInfo | undefined,
+      current: string | undefined,
+    ): Promise<{ level: string; levels: string[] } | null> => {
+      if (!model?.provider || !model?.id) return null;
       try {
-        const prefs = await window.pi.getThinkingPrefs();
-        const level = prefs[`${model.provider}/${model.id}`];
-        if (level && level !== current) {
+        const [levelsRaw, prefs] = await Promise.all([
+          window.pi.send({ type: "get_available_thinking_levels" }).catch(() => null) as Promise<{
+            levels?: unknown;
+          } | null>,
+          window.pi.getThinkingPrefs().catch(() => ({}) as Record<string, string>),
+        ]);
+        const levels = normalizeThinkingLevels(levelsRaw);
+        // 没有每模型记忆就沿用 pi 当前档位（不覆盖用户在 pi 设置里的默认）
+        const wanted = prefs[`${model.provider}/${model.id}`] ?? current ?? levels[0] ?? "off";
+        const level = clampThinkingLevel(String(wanted), levels);
+        if (level !== current) {
           await window.pi.send({ type: "set_thinking_level", level });
-          return level;
         }
-      } catch {}
-      return current ?? null;
+        return { level, levels };
+      } catch {
+        return null;
+      }
     },
     [],
   );
+
+  // 工具名 → 扩展来源（聊天里的工具行标注「哪个插件干的」）。desktop-health
+  // 扩展在 session_start 写快照；进程刚起来时文件可能还没落盘，短暂重试。
+  const refreshExtensionSources = useCallback(async () => {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const status = await window.pi.extensions.status().catch(() => null);
+      const tools = status?.health?.tools ?? [];
+      if (tools.length) {
+        const map: Record<string, string> = {};
+        for (const tool of tools) {
+          const source = tool.source ?? "";
+          if (!source || source.startsWith("builtin:")) continue;
+          const name = source.split(/[\\/]/).filter(Boolean).pop();
+          if (name) map[tool.name] = name;
+        }
+        setState((s) => ({ ...s, extensionSources: map }));
+        return;
+      }
+      await sleep(200);
+    }
+  }, []);
+  const clearExtensionError = useCallback(() => {
+    setState((s) => (s.extensionError ? { ...s, extensionError: null } : s));
+  }, []);
 
   const boot = useCallback(
     async (cwd?: string) => {
@@ -351,8 +446,16 @@ export function usePi() {
           st.model as ModelInfo | undefined,
           String(st.thinkingLevel ?? "off"),
         );
-        if (applied) setState((s) => ({ ...s, thinkingLevel: applied }));
+        if (applied) {
+          setState((s) => ({
+            ...s,
+            thinkingLevel: applied.level,
+            thinkingLevels: applied.levels,
+          }));
+        }
         refreshSessions();
+        // 工具来源快照（session_start 后由 desktop-health 扩展写出）
+        void refreshExtensionSources();
       } catch (err) {
         setState((s) => ({
           ...s,
@@ -613,7 +716,13 @@ export function usePi() {
       (state_.model as ModelInfo | undefined) ?? stateRef.current?.model,
       (state_.thinkingLevel as string | undefined) ?? stateRef.current?.thinkingLevel,
     );
-    if (applied) setState((s) => ({ ...s, thinkingLevel: applied }));
+    if (applied) {
+      setState((s) => ({
+        ...s,
+        thinkingLevel: applied.level,
+        thinkingLevels: applied.levels,
+      }));
+    }
     const currentFile = (state_.sessionFile as string | undefined) ?? stateRef.current?.sessionFile;
     if (currentFile) {
       const turnChanges = await window.pi.turns.list(currentFile).catch(() => []);
@@ -682,13 +791,39 @@ export function usePi() {
       window.pi.cfg
         .setSetting({ defaultProvider: model.provider, defaultModel: model.id })
         .catch(() => null);
-      // 切模型后按记忆注入该模型的思考档位
+      // 切模型后按记忆注入该模型的思考档位（并按新模型支持的档位收敛）
       const applied = await applyThinkingPref(model, stateRef.current?.thinkingLevel);
-      if (applied && applied !== stateRef.current?.thinkingLevel) {
-        setState((s) => ({ ...s, thinkingLevel: applied }));
+      if (applied) {
+        setState((s) => ({
+          ...s,
+          thinkingLevel: applied.level,
+          thinkingLevels: applied.levels,
+        }));
       }
     },
     [send, applyThinkingPref],
+  );
+
+  // 内部/定向切模型的档位注入：只在该模型有用户记忆时改，否则沿用 pi 的默认。
+  const applyThinkingFor = useCallback(
+    async (sessionFile: string | undefined, model: ModelInfo) => {
+      try {
+        const target = sessionFile ? { sessionFile } : {};
+        const [levelsRaw, prefs] = await Promise.all([
+          send({ type: "get_available_thinking_levels", ...target }),
+          window.pi.getThinkingPrefs().catch(() => ({}) as Record<string, string>),
+        ]);
+        const levels = normalizeThinkingLevels(levelsRaw);
+        const wanted = prefs[`${model.provider}/${model.id}`];
+        if (!wanted) return null;
+        const level = clampThinkingLevel(String(wanted), levels);
+        await send({ type: "set_thinking_level", level, ...target });
+        return { level, levels };
+      } catch {
+        return null;
+      }
+    },
+    [send],
   );
 
   // Internal model switch (dual-model chain): updates the live session but
@@ -696,9 +831,18 @@ export function usePi() {
   const switchModel = useCallback(
     async (model: ModelInfo) => {
       setState((s) => ({ ...s, model }));
-      return send({ type: "set_model", provider: model.provider, modelId: model.id });
+      const res = await send({ type: "set_model", provider: model.provider, modelId: model.id });
+      const applied = await applyThinkingFor(undefined, model);
+      if (applied) {
+        setState((s) => ({
+          ...s,
+          thinkingLevel: applied.level,
+          thinkingLevels: applied.levels,
+        }));
+      }
+      return res;
     },
-    [send],
+    [send, applyThinkingFor],
   );
 
   // 定向切模型：后台会话的双模型链路只改自己的会话，不碰当前活动会话。
@@ -712,26 +856,43 @@ export function usePi() {
         sessionFile,
       });
       if (res) setState((s) => (s.sessionFile === sessionFile ? { ...s, model } : s));
+      const applied = await applyThinkingFor(sessionFile, model);
+      if (applied) {
+        setState((s) =>
+          s.sessionFile === sessionFile
+            ? { ...s, thinkingLevel: applied.level, thinkingLevels: applied.levels }
+            : s,
+        );
+      }
       return res;
     },
-    [send],
+    [send, applyThinkingFor],
   );
 
   // 每模型思考档位记忆：存 ui.json（我们自己的文件，pi 永不覆盖），
   // boot/切会话/切模型后按记忆注入。pi 的 settings.json 旁路写会被它
   // 的进程内存覆盖，所以不走那条路。（注入函数 applyThinkingPref 定义在
-  // boot 之前，见上。）
+  // boot 之前，见上。）用户改档位时以 pi 的实际生效值为准并记录：
+  // 模型不支持时 pi 会 clamp，UI 必须跟着变，不能继续显示请求值。
   const setThinking = useCallback(
     async (level: string) => {
-      setState((s) => ({ ...s, thinkingLevel: level }));
-      await send({ type: "set_thinking_level", level });
-      if (state.model?.provider && state.model?.id) {
+      const levels = stateRef.current?.thinkingLevels?.length
+        ? stateRef.current.thinkingLevels
+        : [...THINKING_LEVELS];
+      const wanted = clampThinkingLevel(level, levels);
+      setState((s) => ({ ...s, thinkingLevel: wanted }));
+      await send({ type: "set_thinking_level", level: wanted });
+      const st = (await send({ type: "get_state" })) as { thinkingLevel?: string } | null;
+      const effective = typeof st?.thinkingLevel === "string" ? st.thinkingLevel : wanted;
+      if (effective !== wanted) setState((s) => ({ ...s, thinkingLevel: effective }));
+      const model = stateRef.current?.model;
+      if (model?.provider && model?.id) {
         window.pi
-          .setThinkingPref({ provider: state.model.provider, modelId: state.model.id, level })
+          .setThinkingPref({ provider: model.provider, modelId: model.id, level: effective })
           .catch(() => null);
       }
     },
-    [send, state.model],
+    [send],
   );
 
   // 新建会话 = 在主进程里新开一个会话槽（独立 pi 进程），不打断当前会话。
@@ -774,15 +935,27 @@ export function usePi() {
       (fresh.model as ModelInfo | undefined) ?? stateRef.current?.model,
       (fresh.thinkingLevel as string | undefined) ?? stateRef.current?.thinkingLevel,
     );
-    if (applied) setState((s) => ({ ...s, thinkingLevel: applied }));
+    if (applied) {
+      setState((s) => ({
+        ...s,
+        thinkingLevel: applied.level,
+        thinkingLevels: applied.levels,
+      }));
+    }
     refreshSessions();
   }, [refreshSessions, applyThinkingPref]);
 
   // 打开项目 = 固定进项目列表 + 在该目录**新建一个会话槽**。
   // 必须走 pi:createSession（唯一临时键、独立进程）：以前的 boot（pi:start）
   // 用共享键起新会话，多项目并行时可能命中/重绑别的正在跑的槽。
+  // 新目录先过「信任此文件夹」确认（已有项目/会话目录视为已信任）。
   const openProject = useCallback(
     async (dir: string) => {
+      const trust = await window.pi.trust.check(dir).catch(() => null);
+      if (trust && !trust.trusted && !trust.known) {
+        window.dispatchEvent(new CustomEvent("pi:trust-required", { detail: { dir } }));
+        return;
+      }
       await window.pi.projects.add(dir).catch(() => null);
       await newSession(dir);
     },
@@ -993,8 +1166,21 @@ export function usePi() {
         // Session files record their own cwd; cross-project switches follow it.
         ...(cwd ? { cwd } : {}),
       }));
+      // 切会话后按该会话模型的记忆档位注入（不同模型支持范围不同）
+      const applied = await applyThinkingPref(
+        (state_.model as ModelInfo | undefined) ?? stateRef.current?.model,
+        String(state_.thinkingLevel ?? "off"),
+      );
+      if (seq !== openSeq.current) return;
+      if (applied) {
+        setState((s) => ({
+          ...s,
+          thinkingLevel: applied.level,
+          thinkingLevels: applied.levels,
+        }));
+      }
     },
-    [],
+    [applyThinkingPref],
   );
 
   // 活动会话的视图随消息更新写回缓存（切走再切回能直接用）
@@ -1024,6 +1210,12 @@ export function usePi() {
     state.turnChanges,
   ]);
 
+  // 回合结束/切会话时刷新工具来源（MCP 工具可能晚到；文件不再变化时也便宜）
+  useEffect(() => {
+    if (state.isStreaming) return;
+    void refreshExtensionSources();
+  }, [state.isStreaming, state.sessionFile, refreshExtensionSources]);
+
   return {
     state,
     boot,
@@ -1034,6 +1226,7 @@ export function usePi() {
     send,
     clearError,
     clearNotice,
+    clearExtensionError,
     respondDialog,
     undoTurnChange,
     setModel,

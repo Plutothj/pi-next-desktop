@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld("pi", {
   getPlanMode: (sessionFile) => ipcRenderer.invoke("pi:getPlanMode", { sessionFile }),
   setPlanMode: (sessionFile, enabled, autoApprove, chain) =>
     ipcRenderer.invoke("pi:setPlanMode", { sessionFile, enabled, autoApprove, chain }),
+  setAgentMode: (sessionFile, mode) => ipcRenderer.invoke("pi:setAgentMode", { sessionFile, mode }),
   remoteTunnelStart: () => ipcRenderer.invoke("remote:tunnelStart"),
   remoteTunnelStop: () => ipcRenderer.invoke("remote:tunnelStop"),
   switchSession: (sessionFile, cwd, options) =>
@@ -65,9 +66,19 @@ contextBridge.exposeInMainWorld("pi", {
     add: (dir) => ipcRenderer.invoke("projects:add", dir),
     remove: (dir) => ipcRenderer.invoke("projects:remove", dir),
   },
+  trust: {
+    check: (dir) => ipcRenderer.invoke("trust:check", { dir }),
+    add: (dir) => ipcRenderer.invoke("trust:add", { dir }),
+  },
+  extensions: {
+    status: () => ipcRenderer.invoke("extensions:status"),
+    clearErrors: () => ipcRenderer.invoke("extensions:clearErrors"),
+    debugError: (payload) => ipcRenderer.invoke("extensions:debugError", payload),
+  },
   reveal: (target) => ipcRenderer.invoke("pi:reveal", target),
   openExternal: (url) => ipcRenderer.invoke("pi:openExternal", { url }),
   openLocalPath: (path) => ipcRenderer.invoke("pi:openLocalPath", { path }),
+  copyText: (text) => ipcRenderer.invoke("pi:copyText", { text }),
   getThinkingPrefs: () => ipcRenderer.invoke("ui:getThinkingPrefs"),
   setThinkingPref: (payload) => ipcRenderer.invoke("ui:setThinkingPref", payload),
   showWindow: () => ipcRenderer.invoke("pi:showWindow"),
@@ -120,6 +131,7 @@ contextBridge.exposeInMainWorld("pi", {
   tree: (cwd, dir = "") => ipcRenderer.invoke("files:tree", { cwd, dir }),
   readFile: (cwd, file, abs) => ipcRenderer.invoke("files:read", { cwd, file, abs }),
   pickPreview: () => ipcRenderer.invoke("files:pickPreview"),
+  approvePreview: (abs) => ipcRenderer.invoke("files:approve", abs),
   debugApproveFile: (abs) => ipcRenderer.invoke("files:debugApprove", abs),
   saveAttachment: (payload) => ipcRenderer.invoke("attachments:save", payload),
   recordAttachments: (payload) => ipcRenderer.invoke("attachments:record", payload),

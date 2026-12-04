@@ -1,10 +1,16 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUpIcon,
+  CheckIcon,
+  ChevronDownIcon,
   CornerDownLeftIcon,
   FileIcon,
+  HandIcon,
+  LightbulbIcon,
   ListPlusIcon,
   PlusIcon,
+  ShieldCheckIcon,
+  ShieldIcon,
   SlashIcon,
   SquareIcon,
   Loader2Icon,
@@ -27,18 +33,45 @@ import {
 } from "@/components/ai-elements/prompt-input";
 import { cn } from "@/lib/utils";
 import { stripAttachmentBlocks, stripSkillBlock } from "@/lib/promptPrefixes";
-import type { CommandInfo, QueueState } from "@/lib/pi";
+import type { AgentMode, CommandInfo, QueueState } from "@/lib/pi";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 
 /** Local commands the composer handles itself, merged with pi's own list. */
 export const LOCAL_COMMANDS = [
   { name: "new", description: "开始新会话" },
   { name: "compact", description: "压缩上下文" },
   { name: "plan", description: "切换计划模式：只读探索，产出计划后经你批准" },
+  { name: "plugin", description: "扩展管理：查看加载状态、工具/命令与运行期错误" },
+];
+
+// 协作模式（对齐 ZCode）：决定改文件/执行命令前是否询问。
+export const AGENT_MODES: {
+  value: AgentMode;
+  label: string;
+  description: string;
+  Icon: typeof LightbulbIcon;
+}[] = [
+  { value: "plan", label: "计划模式", description: "编辑前先出计划", Icon: LightbulbIcon },
+  { value: "ask", label: "变更前确认", description: "改文件前先问我", Icon: HandIcon },
+  { value: "auto", label: "自主模式", description: "在有风险时询问", Icon: ShieldIcon },
+  { value: "full", label: "完全访问", description: "减少确认次数", Icon: ShieldCheckIcon },
 ];
 
 type Suggestion =
-  | { kind: "command"; name: string; description: string }
+  | { kind: "command"; name: string; description: string; source?: string; sourcePath?: string }
   | { kind: "file"; path: string };
+
+// 触发符前面允许：开头、空白、中文/日文文字与全角标点。中文输入习惯不在
+// 词与词之间打空格（"帮我看下@"），只认 \s 会让 @ 在中文后面完全没反应；
+// 同时避免把 http:// 里的 / 或邮箱里的 @ 当成触发符。
+const TRIGGER_BEFORE = String.raw`(?:^|[\s\u3000-\u303f\uff00-\uffef\u4e00-\u9fff])`;
+const SLASH_TRIGGER = new RegExp(`${TRIGGER_BEFORE}\\/([^\\s/]*)$`);
+const AT_TRIGGER = new RegExp(`${TRIGGER_BEFORE}@([^\\s@]*)$`);
 
 // memo：流式 delta 只影响 Transcript。App 每 16ms 重渲染时，只要命令列表/队列/
 // 流式状态没变，Composer（含输入框、模型选择器、工具行）整块跳过 reconcile。
@@ -53,8 +86,8 @@ function ComposerBase({
   onSubmit,
   onStop,
   onLocalCommand,
-  onTogglePlan,
-  planMode,
+  agentMode,
+  onAgentModeChange,
   children,
 }: {
   streaming: boolean;
@@ -67,8 +100,8 @@ function ComposerBase({
   onSubmit: (message: PromptInputMessage, behavior?: "steer" | "followUp") => void;
   onStop: () => void;
   onLocalCommand: (name: string) => void;
-  onTogglePlan: () => void;
-  planMode: boolean;
+  agentMode: AgentMode;
+  onAgentModeChange: (mode: AgentMode) => void;
   children?: React.ReactNode;
 }) {
   if ((window as any).__perfRender) (window as any).__perfRender.composer++;
@@ -83,23 +116,40 @@ function ComposerBase({
   // cannot carry the modifier, so stash it here for exactly one submit.
   const behaviorRef = useRef<"steer" | undefined>(undefined);
 
-  const slashQuery = text.match(/^\/(\S*)$/)?.[1];
-  const atQuery = text.match(/(?:^|\s)@([^\s@]*)$/)?.[1];
+  const slashMatch = text.match(SLASH_TRIGGER);
+  const atMatch = text.match(AT_TRIGGER);
+  const slashQuery = slashMatch?.[1];
+  const atQuery = atMatch?.[1];
+  // 触发符在文本里的下标（查询串紧跟在它后面）
+  const slashAt = slashQuery === undefined ? -1 : text.length - slashQuery.length - 1;
 
   const commandList = useMemo(() => {
     const merged = [
-      ...LOCAL_COMMANDS,
+      ...LOCAL_COMMANDS.map((c) => ({ ...c, source: "local", sourcePath: undefined })),
       ...commands
         .filter((c) => !LOCAL_COMMANDS.some((l) => l.name === c.name))
-        .map((c) => ({ name: c.name, description: c.description ?? c.source ?? "" })),
+        .map((c) => ({
+          name: c.name,
+          description: c.description ?? c.source ?? "",
+          source: c.source,
+          sourcePath: c.sourceInfo?.path,
+        })),
     ];
     const q = (slashQuery ?? "").toLowerCase();
     return merged.filter((c) => c.name.toLowerCase().includes(q));
   }, [commands, slashQuery]);
 
-  // @-mentions come from a bounded directory walk in the main process.
+  // 建议列表必须**跟着文本整体重算**：之前 / 与 @ 各一个 effect，文本改到
+  // 两者都不匹配时没有任何 effect 触发，弹层会停在上一次的结果上（输错一个
+  // 字后菜单还挂着）。这里统一成一个 effect，任何文本变化都重新判定。
   useEffect(() => {
+    if (slashQuery !== undefined) {
+      setSuggestions(commandList.map((c) => ({ kind: "command" as const, ...c })));
+      setActive(0);
+      return;
+    }
     if (atQuery === undefined) {
+      requestRef.current += 1; // 让在途的文件查询作废
       setSuggestions([]);
       return;
     }
@@ -109,27 +159,27 @@ function ComposerBase({
       setSuggestions(files.map((path) => ({ kind: "file" as const, path })));
       setActive(0);
     });
-  }, [atQuery, cwd]);
-
-  useEffect(() => {
-    if (slashQuery !== undefined) {
-      setSuggestions(commandList.map((c) => ({ kind: "command" as const, ...c })));
-      setActive(0);
-    }
-  }, [slashQuery, commandList]);
+  }, [text, cwd, commandList, slashQuery, atQuery]);
 
   const pick = useCallback(
     (item: Suggestion) => {
       if (item.kind === "command") {
-        controller.textInput.setInput("");
-        if (LOCAL_COMMANDS.some((l) => l.name === item.name)) onLocalCommand(item.name);
-        else controller.textInput.setInput(`/${item.name} `);
+        const isLocal = LOCAL_COMMANDS.some((l) => l.name === item.name);
+        // 命令在文本中段时，把已经写下的文字变成参数（pi 只展开开头的
+        // /命令 与 /skill:，原地插入不会生效）
+        const prefix = slashAt > 0 ? text.slice(0, slashAt).trimEnd() : "";
+        if (isLocal) {
+          controller.textInput.setInput(prefix);
+          onLocalCommand(item.name);
+        } else {
+          controller.textInput.setInput(prefix ? `/${item.name} ${prefix}` : `/${item.name} `);
+        }
       } else {
         controller.textInput.setInput(text.replace(/@([^\s@]*)$/, `@${item.path} `));
       }
       setSuggestions([]);
     },
-    [controller, onLocalCommand, text],
+    [controller, onLocalCommand, text, slashAt],
   );
 
   // PromptInputTextarea's built-in Enter handling is overridden by this
@@ -339,17 +389,7 @@ function ComposerBase({
         <PromptInputFooter className="px-2 pb-2">
           <PromptInputTools className="min-w-0 flex-1 flex-wrap">
             {children}
-            <PromptInputButton
-              className={cn("gap-1 text-xs", planMode && "text-primary")}
-              onClick={onTogglePlan}
-              title={
-                planMode
-                  ? "计划模式已开启：工具只读，模型产出计划后由你批准"
-                  : "计划模式：先只读探索、产出计划，经你批准后才开始改文件"
-              }
-            >
-              {planMode ? "计划中" : "计划"}
-            </PromptInputButton>
+            <AgentModePicker mode={agentMode} onChange={onAgentModeChange} />
             <PromptInputButton
               className="text-xs"
               onClick={attachments.openFileDialog}
@@ -389,6 +429,59 @@ function ComposerBase({
 
 export const Composer = memo(ComposerBase);
 
+/**
+ * 协作模式选择器（对齐 ZCode 的权限模式）：决定写文件/跑命令前要不要确认。
+ * 弹层从输入框上方弹出，当前模式打勾。
+ */
+function AgentModePicker({
+  mode,
+  onChange,
+}: {
+  mode: AgentMode;
+  onChange: (mode: AgentMode) => void;
+}) {
+  const current = AGENT_MODES.find((m) => m.value === mode) ?? AGENT_MODES[2];
+  const Icon = current.Icon;
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <PromptInputButton
+          className={cn("gap-1 text-xs", mode === "plan" && "text-primary")}
+          title="协作模式：决定写文件 / 执行命令前是否先征求你的同意"
+        >
+          <Icon className="size-3.5" />
+          {current.label}
+          <ChevronDownIcon className="size-3 opacity-60" />
+        </PromptInputButton>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-72" side="top">
+        {AGENT_MODES.map((item) => (
+          <DropdownMenuItem
+            className="items-start gap-2 py-2"
+            key={item.value}
+            onSelect={() => onChange(item.value)}
+          >
+            <item.Icon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="text-xs font-medium">{item.label}</span>
+              <span className="text-[11px] text-muted-foreground">{item.description}</span>
+            </span>
+            {mode === item.value ? <CheckIcon className="mt-0.5 size-3.5 shrink-0" /> : null}
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function sourceLabel(source?: string) {
+  if (source === "local") return "本地";
+  if (source === "skill") return "技能";
+  if (source === "prompt") return "模板";
+  if (source === "extension") return "扩展";
+  return null;
+}
+
 function SuggestionRow({
   item,
   active,
@@ -422,7 +515,17 @@ function SuggestionRow({
         <>
           <span className="shrink-0 font-mono">{item.name}</span>
           {item.description ? (
-            <span className="truncate text-muted-foreground">{item.description}</span>
+            <span className="min-w-0 flex-1 truncate text-muted-foreground">{item.description}</span>
+          ) : (
+            <span className="flex-1" />
+          )}
+          {sourceLabel(item.source) ? (
+            <span
+              className="shrink-0 rounded bg-muted px-1 text-[9px] text-muted-foreground/80"
+              title={item.sourcePath ?? `来源：${item.source}`}
+            >
+              {sourceLabel(item.source)}
+            </span>
           ) : null}
         </>
       ) : (
@@ -432,7 +535,7 @@ function SuggestionRow({
         </span>
       )}
       {active ? (
-        <CornerDownLeftIcon className="ml-auto size-3 shrink-0 text-muted-foreground" />
+        <CornerDownLeftIcon className="ml-1 size-3 shrink-0 text-muted-foreground" />
       ) : null}
     </button>
   );

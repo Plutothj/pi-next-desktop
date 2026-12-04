@@ -78,6 +78,10 @@ export function createSessionPool({ send, makeEnv, buildArgs, activeKey, onEvent
             if (rec.type === "agent_start" || rec.type === "agent_settled" || rec.type === "agent_end") {
               send({ type: "session_status", sessionFile: slot.file, isStreaming: slot.streaming });
             }
+            // 扩展报错必须让主进程记账（设置 → 扩展里能看到后台会话的错误）
+            if (rec.type === "extension_error") {
+              send({ ...rec, sessionFile: slot.file });
+            }
             return;
           }
         }

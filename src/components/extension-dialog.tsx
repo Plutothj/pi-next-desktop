@@ -58,6 +58,9 @@ export function ExtensionDialog({
 
   if (!dialog) return null;
 
+  // 计划审批与普通权限确认共用 confirm 方法：按钮文案按标题区分
+  const planApproval = /计划/.test(dialog.title ?? "");
+
   return (
     <div
       aria-label={dialog.title ?? "Pi 扩展请求"}
@@ -153,7 +156,7 @@ export function ExtensionDialog({
             onClick={() => onRespond(dialog, { confirmed: true })}
             size="sm"
           >
-            批准并开始实施
+            {planApproval ? "批准并开始实施" : "允许"}
           </Button>
         </div>
       ) : dialog.method === "select" && !freeform ? null : (

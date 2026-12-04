@@ -1,5 +1,6 @@
-// 浏览器控制设置：Playwright 驱动系统 Chrome/Edge（不下载额外浏览器）。
-// 设置在 agent 目录的 browser-control.json 里，扩展每次调用前读取，改完立即生效。
+// 浏览器控制设置：默认驱动右侧内置浏览器；也可以切到系统 Chrome/Edge
+// （Playwright，不下载额外 Chromium）。设置在 agent 目录的 browser-control.json
+// 里，扩展每次调用前读取，改完立即生效。
 import { useEffect, useState } from "react";
 import { CheckIcon, ExternalLinkIcon, Loader2Icon, Trash2Icon } from "lucide-react";
 import { Section } from "@/components/settings/shared";
@@ -72,7 +73,7 @@ export function BrowserControlPanel() {
     <div className="space-y-6">
       <Section
         title="浏览器控制"
-        hint="让模型用 Playwright 打开并操作系统 Chrome/Edge，适合前端开发时验证页面。浏览器窗口会真实打开，你可以全程看着它操作。"
+        hint="让模型打开并操作浏览器。默认使用右侧内置浏览器（可随时拖宽/放大查看）；也可以切到系统 Chrome/Edge，浏览器窗口会真实打开。"
       >
         <div className="flex items-center gap-3 border-b py-3">
           <div className="min-w-0 flex-1">
@@ -96,9 +97,9 @@ export function BrowserControlPanel() {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
+              <SelectItem value="builtin">内置浏览器</SelectItem>
               <SelectItem value="chrome">Google Chrome</SelectItem>
               <SelectItem value="msedge">Microsoft Edge</SelectItem>
-              <SelectItem value="auto">自动</SelectItem>
             </SelectContent>
           </Select>
         </div>

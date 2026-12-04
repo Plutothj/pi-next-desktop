@@ -1,4 +1,5 @@
 import {
+  AlertTriangleIcon,
   BotIcon,
   BrainIcon,
   ClipboardListIcon,
@@ -51,6 +52,7 @@ import { ShortcutsDialog } from "@/components/shortcuts-dialog";
 import { SessionSidebar } from "@/components/sidebar";
 import { SplitPane } from "@/components/split-pane";
 import { TerminalPanel } from "@/components/terminal-panel";
+import { TrustFolderDialog } from "@/components/trust-folder-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -72,11 +74,11 @@ import { useTasks } from "@/hooks/useTasks";
 import { useTheme } from "@/hooks/useTheme";
 import { useUpdater } from "@/hooks/useUpdater";
 import { expandAttachments } from "@/lib/attachments";
-import { lastAssistantTextOf, type PiMessage, textOf } from "@/lib/pi";
+import { lastAssistantTextOf, THINKING_LEVELS, type AgentMode, type PiMessage, textOf } from "@/lib/pi";
 import { stripAttachmentBlocks, stripDirective, stripSkillBlock } from "@/lib/promptPrefixes";
 import { cn } from "@/lib/utils";
 
-const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const THINKING = [...THINKING_LEVELS];
 
 export default function App() {
   return (
@@ -98,6 +100,7 @@ function Shell() {
     send,
     clearError,
     clearNotice,
+    clearExtensionError,
     respondDialog,
     undoTurnChange,
     setModel,
@@ -119,8 +122,8 @@ function Shell() {
   const [remoteOpen, setRemoteOpen] = useState(false);
   const [remoteError, setRemoteError] = useState<string | null>(null);
   const [remoteRestarting, setRemoteRestarting] = useState(false);
-  const [planMode, setPlanMode] = useState(false);
-  // 计划模式是会话级事实（扩展每次 tool_call 读会话旁路的 sidecar），
+  const [agentMode, setAgentModeState] = useState<AgentMode>("auto");
+  // 协作模式是会话级事实（扩展每次 tool_call 读会话旁路的 sidecar），
   // 这里切会话/回合结束/流式中轮询把它同步到 UI（模型也能主动 EnterPlanMode）。
   useEffect(() => {
     const file = state.sessionFile;
@@ -129,7 +132,7 @@ function Shell() {
     window.pi
       .getPlanMode(file)
       .then((r) => {
-        if (alive) setPlanMode(Boolean(r.enabled));
+        if (alive) setAgentModeState(r.mode ?? (r.enabled ? "plan" : "auto"));
       })
       .catch(() => null);
     return () => {
@@ -143,20 +146,44 @@ function Shell() {
     const id = setInterval(() => {
       window.pi
         .getPlanMode(file)
-        .then((r) => setPlanMode(Boolean(r.enabled)))
+        .then((r) => setAgentModeState(r.mode ?? (r.enabled ? "plan" : "auto")))
         .catch(() => null);
     }, 1500);
     return () => clearInterval(id);
   }, [state.isStreaming, state.sessionFile]);
 
+  const setAgentMode = useCallback(
+    async (mode: AgentMode) => {
+      setAgentModeState(mode);
+      const file = state.sessionFile;
+      if (file) await window.pi.setAgentMode(file, mode).catch(() => null);
+    },
+    [state.sessionFile],
+  );
+  const planMode = agentMode === "plan";
   const togglePlanMode = useCallback(async () => {
-    const next = !planMode;
-    setPlanMode(next);
     const file = state.sessionFile;
-    if (file) await window.pi.setPlanMode(file, next).catch(() => null);
+    if (!file) {
+      setAgentModeState(planMode ? "auto" : "plan");
+      return;
+    }
+    // 走 setPlanMode：进入/离开计划模式时由主进程记住并恢复原模式
+    const res = await window.pi.setPlanMode(file, !planMode).catch(() => null);
+    if (res?.ok && res.mode) setAgentModeState(res.mode);
+    else setAgentModeState(planMode ? "auto" : "plan");
   }, [planMode, state.sessionFile]);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
+  // 新目录第一次作为项目打开：先弹「信任此文件夹吗？」（与 ZCode 同款确认）
+  const [trustDir, setTrustDir] = useState<string | null>(null);
+  useEffect(() => {
+    const onTrustRequired = (event: Event) => {
+      const dir = (event as CustomEvent<{ dir?: string }>).detail?.dir;
+      if (typeof dir === "string" && dir) setTrustDir(dir);
+    };
+    window.addEventListener("pi:trust-required", onTrustRequired);
+    return () => window.removeEventListener("pi:trust-required", onTrustRequired);
+  }, []);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   // 并排窗格：右栏显示另一个会话的实时转录（只读），点聚焦互换。
   const [splitPane, setSplitPane] = useState<{ file: string; cwd?: string } | null>(null);
@@ -247,6 +274,11 @@ function Shell() {
   });
 
   const [panel, setPanel] = useState<PanelTab | null>(null);
+  // 内置浏览器「放大」：右侧栏临时占大半个窗口（AI 操作页面时也看得清）
+  const [panelExpanded, setPanelExpanded] = useState(false);
+  useEffect(() => {
+    if (panel !== "browser") setPanelExpanded(false);
+  }, [panel]);
   // 右侧面板宽度：可拖拽调整并持久化（表格预览需要横向空间）
   const [panelWidth, setPanelWidth] = useState(384);
   useEffect(() => {
@@ -259,6 +291,7 @@ function Shell() {
   }, []);
   const startPanelResize = useCallback((event: React.PointerEvent) => {
     event.preventDefault();
+    setPanelExpanded(false);
     const startX = event.clientX;
     const startWidth = panelWidth;
     const onMove = (e: PointerEvent) => {
@@ -513,11 +546,26 @@ function Shell() {
     [send, prompt, state.queue, snapshotQueuedPayloads],
   );
 
+  // 本地命令：只在没有附件时拦截（手打完整命令 + Enter 与从建议列表点选等价，
+  // 否则 /new、/plan、/plugin 会被当成 prompt 发给 pi）。
+  const localCommand = (name: string) => {
+    if (name === "new") newSession();
+    else if (name === "compact") compact();
+    else if (name === "plan") void togglePlanMode();
+    else if (name === "plugin") openSettings("extensions");
+  };
+
   const submit = async (message: PromptInputMessage, behavior?: "steer" | "followUp") => {
     const text = message.text.trim();
     if (!text) return;
     // 新会话还在后台预热：此时发 prompt 会路由到还没起来的 pi
     if (state.loadingSession) return;
+    const local = !message.files?.length ? text.match(/^\/(new|compact|plan|plugin)\s*$/)?.[1] : undefined;
+    if (local) {
+      controller.textInput.setInput("");
+      localCommand(local);
+      return;
+    }
     // 附件分流：图片走原生 image part，其余解析为文本块内联进 prompt
     const { images, extraText, saved } = await expandAttachments(message.files);
     // 附件落盘索引：按 (cwd, ts) 记账，聊天里的 chip 据此点开预览
@@ -542,25 +590,20 @@ function Shell() {
     prompt(extraText ? `${text}\n\n${extraText}` : text, images, behavior ?? "followUp");
   };
 
-  const localCommand = (name: string) => {
-    if (name === "new") newSession();
-    else if (name === "compact") compact();
-    else if (name === "plan") void togglePlanMode();
-  };
   // Composer 是 memo 的：提交/本地命令/计划开关用 ref 包一层，身份在整个会话期间
   // 保持不变（否则 App 每次渲染都给它新 props，memo 形同虚设）。
   const submitRef = useRef(submit);
   submitRef.current = submit;
   const localCommandRef = useRef(localCommand);
   localCommandRef.current = localCommand;
-  const togglePlanRef = useRef(togglePlanMode);
-  togglePlanRef.current = togglePlanMode;
+  const setAgentModeRef = useRef(setAgentMode);
+  setAgentModeRef.current = setAgentMode;
   const stableSubmit = useCallback((message: PromptInputMessage, behavior?: "steer" | "followUp") => {
     void submitRef.current(message, behavior);
   }, []);
   const stableLocalCommand = useCallback((name: string) => localCommandRef.current(name), []);
-  const stableTogglePlan = useCallback(() => {
-    void togglePlanRef.current();
+  const stableSetAgentMode = useCallback((mode: AgentMode) => {
+    void setAgentModeRef.current(mode);
   }, []);
   const clearQueue = useCallback(() => {
     void send({ type: "clear_queue" });
@@ -718,8 +761,15 @@ function Shell() {
   const tasksRunning = tasks.some((t) => t.status === "running");
   // Composer 的 children 也要稳定，否则 memo 每次都被新元素击穿。
   // 只依赖 Composer 实际用到的低速字段（统计/模型/思考档位/双模型开关）。
-  const composerTools = useMemo(
-    () => (
+  const composerTools = useMemo(() => {
+    // 每个模型支持的思考档位不同（非 reasoning 只有 off；xhigh/max 需要模型
+    // 显式 thinkingLevelMap）。列表以 pi 的 get_available_thinking_levels 为准，
+    // 当前值不在列表里时补在末尾，避免 Select 显示空白。
+    const levels = state.thinkingLevels?.length ? state.thinkingLevels : THINKING;
+    const thinkingOptions = levels.includes(state.thinkingLevel)
+      ? levels
+      : [...levels, state.thinkingLevel];
+    return (
       <>
         <ContextUsage onRefresh={refreshStats} stats={stats} />
         <PromptInputButton
@@ -744,13 +794,24 @@ function Shell() {
           </PromptInputButton>
         ) : null}
         <ModelPicker model={state.model} models={state.models} onSelect={setModel} />
-        <PromptInputSelect onValueChange={setThinking} value={state.thinkingLevel}>
-          <PromptInputSelectTrigger className="h-7 gap-1 text-xs">
+        <PromptInputSelect
+          disabled={thinkingOptions.length <= 1}
+          onValueChange={setThinking}
+          value={state.thinkingLevel}
+        >
+          <PromptInputSelectTrigger
+            className="h-7 gap-1 text-xs"
+            title={
+              thinkingOptions.length <= 1
+                ? "当前模型不支持调整思考档位（只有 off）"
+                : "思考档位（按当前模型支持的范围自动收敛）"
+            }
+          >
             <BrainIcon className="size-3.5" />
             <PromptInputSelectValue />
           </PromptInputSelectTrigger>
           <PromptInputSelectContent>
-            {THINKING.map((t) => (
+            {thinkingOptions.map((t) => (
               <PromptInputSelectItem key={t} value={t}>
                 {t}
               </PromptInputSelectItem>
@@ -758,7 +819,8 @@ function Shell() {
           </PromptInputSelectContent>
         </PromptInputSelect>
       </>
-    ),
+    );
+  },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 只跟低速状态变化
     [
       stats,
@@ -768,6 +830,7 @@ function Shell() {
       state.model,
       state.models,
       state.thinkingLevel,
+      state.thinkingLevels,
       setModel,
       setThinking,
     ],
@@ -829,6 +892,32 @@ function Shell() {
           </div>
         ) : null}
 
+        {state.extensionError ? (
+          <div className="flex items-center gap-2 border-b bg-amber-500/10 px-4 py-1.5 text-[11px] text-amber-700 dark:text-amber-400">
+            <AlertTriangleIcon className="size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 truncate" title={state.extensionError.error}>
+              扩展{" "}
+              {state.extensionError.extensionPath.split(/[\\/]/).filter(Boolean).pop() ?? "未知"}{" "}
+              在 {state.extensionError.event || "运行"} 时出错：{state.extensionError.error}
+            </span>
+            <button
+              className="shrink-0 rounded px-1 underline-offset-2 hover:underline"
+              onClick={() => openSettings("extensions")}
+              type="button"
+            >
+              查看
+            </button>
+            <button
+              className="shrink-0 rounded px-1 opacity-60 hover:opacity-100"
+              onClick={clearExtensionError}
+              title="清除提示"
+              type="button"
+            >
+              <XIcon className="size-3.5" />
+            </button>
+          </div>
+        ) : null}
+
         <div className="flex min-h-0 flex-1">
           <div className="flex min-w-0 flex-1 flex-col">
         <Chat onFork={handleFork} onUndoChange={undoTurnChange} state={state} />
@@ -860,15 +949,15 @@ function Shell() {
           <div className="relative">
             <ExtensionDialog dialog={state.dialog} onRespond={respondDialog} />
             <Composer
+              agentMode={agentMode}
               commands={state.commands}
               cwd={state.cwd}
+              onAgentModeChange={stableSetAgentMode}
               onClearQueue={clearQueue}
               onQueueInsert={insertQueued}
               onLocalCommand={stableLocalCommand}
               onStop={dualChain.stopAll}
               onSubmit={stableSubmit}
-              onTogglePlan={stableTogglePlan}
-              planMode={planMode}
               queue={state.queue}
               streaming={state.isStreaming}
             >
@@ -918,7 +1007,15 @@ function Shell() {
         <aside
           className="relative flex shrink-0 flex-col border-l bg-sidebar"
           data-panel
-          style={{ width: panelWidth }}
+          style={{
+            width: panelExpanded
+              ? "min(72vw, 1600px)"
+              : panel === "browser"
+                // 内置浏览器默认给足宽度，否则网页只有一小块；文件/终端等
+                // 面板仍用用户拖出来的 panelWidth
+                ? `max(${panelWidth}px, 38vw)`
+                : panelWidth,
+          }}
         >
           <button
             aria-label="调整面板宽度"
@@ -986,7 +1083,19 @@ function Shell() {
             {panel === "plan" ? (
               <PlanWorkbench cwd={state.cwd} onExecute={executePlan} />
             ) : null}
-            {panel === "browser" ? <BrowserPanel cwd={state.cwd} /> : null}
+            {panel === "browser" ? (
+              <BrowserPanel
+                cwd={state.cwd}
+                expanded={panelExpanded}
+                onReference={(text) => {
+                  // 保留用户已经写好的草稿，把元素引用追加在后面
+                  const prev = controller.textInput.value.trimEnd();
+                  controller.textInput.setInput(prev ? `${prev}\n\n${text}` : text);
+                  document.querySelector<HTMLTextAreaElement>('[data-editor="main"]')?.focus();
+                }}
+                onToggleExpand={() => setPanelExpanded((v) => !v)}
+              />
+            ) : null}
           </div>
         </aside>
       ) : null}
@@ -1035,11 +1144,23 @@ function Shell() {
 
       <CreateProjectDialog
         onCreate={async (dir) => {
-          await window.pi.projects.add(dir).catch(() => null);
+          // 不先 projects.add：否则信任检查会把这个新目录当"已知项目"直接放行
           await openProject(dir);
         }}
         onOpenChange={setCreateProjectOpen}
         open={createProjectOpen}
+      />
+
+      <TrustFolderDialog
+        dir={trustDir}
+        onOpenChange={(open) => {
+          if (!open) setTrustDir(null);
+        }}
+        onTrust={async (dir) => {
+          await window.pi.trust.add(dir).catch(() => null);
+          setTrustDir(null);
+          await openProject(dir);
+        }}
       />
 
       <ShortcutsDialog onOpenChange={setShortcutsOpen} open={shortcutsOpen} />

@@ -31,7 +31,14 @@ export function createAgentBoard({ send, termEnv, agentDir }) {
     const id = `agent-${nextId++}`;
     const rt = resolveRuntime();
     const probe = await probeCli(rt);
-    const argv = [rt.cli, "--mode", "rpc"];
+    const argv = [
+      rt.cli,
+      "--mode",
+      "rpc",
+      // 与主会话一致：在默认 read/bash/edit/write 之上启用 grep/find/ls
+      "--tools",
+      "+grep,+find,+ls",
+    ];
     if (probe.appendPrompt) argv.push("--append-system-prompt", PI_BG_INSTRUCTIONS);
 
     const agent = {

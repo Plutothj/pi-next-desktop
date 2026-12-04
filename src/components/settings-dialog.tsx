@@ -316,7 +316,7 @@ const SECTIONS: SSection[] = [
       {
         key: "defaultTools",
         label: "启用的工具",
-        hint: "逗号分隔。纯名字替换默认集合，+name 增加、-name 移除。",
+        hint: "逗号分隔。纯名字替换默认集合，+name 增加、-name 移除。桌面端始终追加内置 grep/find/ls 搜索工具。",
         type: "list",
         placeholder: "read, bash, edit, write",
       },

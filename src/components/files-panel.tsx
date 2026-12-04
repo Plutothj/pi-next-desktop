@@ -306,12 +306,18 @@ export function FilesPanel({
     });
   };
 
-  // 聊天附件 chip：收到请求就打开该绝对路径文件（预览面板直接展示）
+  // 聊天附件 chip / 回合改动卡片：收到请求就打开该绝对路径文件（预览面板直接
+  // 展示）。这些路径可能在工作区外或属于 git 仓库根，先按"用户点击即授权"
+  // 登记到主进程白名单，否则 files:read 会报「未授权的路径」。
   const lastPreviewSeq = useRef(0);
   useEffect(() => {
     if (!previewRequest?.abs || previewRequest.seq === lastPreviewSeq.current) return;
     lastPreviewSeq.current = previewRequest.seq;
-    void open(previewRequest.abs, previewRequest.abs);
+    const abs = previewRequest.abs;
+    void (async () => {
+      await window.pi.approvePreview(abs).catch(() => null);
+      await open(abs, abs);
+    })();
   }, [previewRequest, open]);
 
   // 当前预览的路径（自动刷新用）

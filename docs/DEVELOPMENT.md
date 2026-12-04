@@ -249,6 +249,7 @@ reject（调用方 `.catch` 语义不变）。启动期预期错误（`pi 未运
 | `pi:send` | RPC payload（可带 `sessionFile` 定向目标会话） | `data \| null` |
 | `pi:pickFolder` | – | `path \| null` |
 | `pi:reveal` | `path` | `shell.openPath` 结果 |
+| `pi:copyText` | `text` | `{ok}`；写系统剪贴板（渲染层 `navigator.clipboard` 失焦抛错时的兜底，Streamdown 复制按钮也走它） |
 | `pi:uiRespond` | `{id, value?, cancelled?, confirmed?}` | `{ok,error?}`（非 pending 请求拒绝） |
 
 ### 5.2 会话
@@ -268,18 +269,23 @@ reject（调用方 `.catch` 语义不变）。启动期预期错误（`pi 未运
 |---|---|---|
 | `projects:list` | – | `ProjectInfo[]`（`path,name,sessions,mtime,stored,exists`） |
 | `projects:add` / `projects:remove` | `dir` | `{ok,error?}` |
+| `trust:check` | `{dir}` | `{trusted,known}`；known = 已在项目列表或已有会话（升级不重复询问） |
+| `trust:add` | `{dir}` | `{ok,path?}`；新目录首次作为项目打开前必须显式信任 |
 | `git:status` | `{cwd}` | `{isRepo,branch,detached,ahead,behind,dirty,error?}` |
 | `git:branches` | `{cwd}` | `{branches[],error?}`（按 committerdate 倒序） |
 | `git:checkout` | `{cwd,branch}` | `{ok,error?}`（`switch` 失败回退 `checkout`） |
 | `files:search` | `{cwd,query}` | `string[]`（≤40，深度/数量受限） |
 | `files:tree` | `{cwd,dir?}` | `{name,path,dir}[]`（≤500） |
-| `files:read` | `{cwd,file,abs?}` | `{content,size}` 或 `{error}`（限工作区、≤1MB） |
+| `files:read` | `{cwd,file,abs?}` | `{content,size}` 或 `{error}`（工作区内 abs 直接可读；工作区外需白名单；≤1MB） |
 | `files:readTable` | `{cwd,file,abs?}` | xlsx/xls → `{ok,sheets:[{name,rows,truncatedRows}],truncatedSheets}`（SheetJS，`raw:false`；上限 30 sheet / 2000 行 / 80 列 / 20MB） |
 | `files:writeTable` | `{cwd,file,abs?,sheetName,rows}` | 预览编辑写回：只重建指定 sheet（其余保留），`=xxx` 文本写成公式；先写临时文件再替换 |
 | `files:readDoc` | `{cwd,file,abs?}` | docx → `{ok,html}`（mammoth 转 HTML，≤20MB；渲染层必过 DOMPurify） |
 | `files:readPdf` | `{cwd,file,abs?}` | pdf → `{ok,data:Uint8Array}`（≤50MB；渲染层 page.js 画 canvas） |
 | `files:extractText` | `{cwd,file,abs?}` | docx/pdf → `{ok,text}`（复用 `attachments:parse`，供预览面板「问 AI」内联） |
 | `files:pickPreview` | – | 系统文件选择器（工作区外的下载/微信接收文件）→ `{ok,path,name}`；选中的绝对路径进本次运行的白名单 |
+| `files:approve` | `abs` | 渲染层用户点击后把绝对路径登记进白名单（回合改动卡片「打开」、聊天附件 chip；git 仓库根可能高于当前 cwd） |
+| `extensions:status` | – | `{health, files, errors, logs}`：desktop-health 快照（已注册工具/命令 + sourceInfo）、扩展目录文件、运行期错误环、相关日志 |
+| `extensions:clearErrors` | – | `{ok}`；清空扩展运行期错误环 |
 | `files:debugApprove` | `abs` | **仅 `PI_DEBUG=1`**：把绝对路径登记进白名单（等价于用户在选择器里选中，供 E2E 验正向路径） |
 | `agents:list` | `{cwd?}` | `AgentProfile[]` |
 | `ssh:hosts` | – | `string[]`（解析 `~/.ssh/config`） |
@@ -396,8 +402,8 @@ React 处理器上的拖放触发默认打开文件）。
 - `/` 命令、`@` 文件引用弹层（组标题、目录灰显、失焦关闭）
 - 附件：粘贴/拖拽/`+` 按钮；图片转 base64 随 prompt 发送
 - 输入框上方：分支 chip、扩展状态 chip、双模型阶段 chip
-- 输入框下方：用量环、双模型按钮、**规划模型 chip**（开启双模型时显示 planner 名称，点击打开配置；右侧模型是执行模型）、模型选择器（锚定弹层，非模态）、思考等级、计划模式、附件、停止/排队/发送
-- 工具栏宽度不够时自动换行（`PromptInputTools` 加 `flex-wrap`），计划模式按钮用短标签「计划中」，避免与思考等级/模型选择器重叠
+- 输入框下方：用量环、双模型按钮、**规划模型 chip**（开启双模型时显示 planner 名称，点击打开配置；右侧模型是执行模型）、模型选择器（锚定弹层，非模态）、思考等级、协作模式选择器（计划 / 变更前确认 / 自主 / 完全访问）、附件、停止/排队/发送
+- 工具栏宽度不够时自动换行（`PromptInputTools` 加 `flex-wrap`），协作模式按钮显示当前模式短名，避免与思考等级/模型选择器重叠
 
 ### 7.4 上下文用量
 
@@ -478,6 +484,13 @@ tool 结果明确要求规划模型停手；执行模型由链路切换后接手
 **模型**：选择模型时写 pi 全局设置（`defaultProvider` / `defaultModel`）。pi 新建会话
 时读取这些键，因此应用重启后保持选择。内部切换（双模型、会话切换）**不写**默认值。
 
+**默认工具集**：pi 的 `DEFAULT_TOOL_NAMES` 只有 `read/bash/edit/write`，`grep/find/ls`
+是内置但默认不启用的工具。桌面端 spawn pi 时统一加 `--tools +grep,+find,+ls`
+（`electron/main.js` 的 `buildArgs` 与 `electron/agents.js`）；`+name` 修饰符会叠加在
+用户 settings 的 `defaultTools` 之上，因此不会覆盖其它增删，也不需要旁路写 pi 的
+settings.json。抓真实请求验证过：`tools` 里包含 `grep/find/ls` 以及扩展注册的
+`browser_*`、`EnterPlanMode`、`TodoWrite` 等。
+
 **思考等级（每模型记忆）**：**不能旁路写 pi 的 `settings.json`**——pi 把整份设置握在
 进程内存里，任何我们写入的键都会被 pi 下一次 `save()`（如切模型）整文件覆盖；RPC
 `set_thinking_level` 也没有 `persist` 选项（`options.persist` 只给 CLI TUI 用）。
@@ -489,6 +502,25 @@ tool 结果明确要求规划模型停手；执行模型由链路切换后接手
 
 pi 内部档位解析顺序：会话内 > `settings.modelThinkingLevels[provider/model]` > 全局
 `defaultThinkingLevel`；模型没声明 `reasoning` 时可用档位只有 `off`（设置会被钳位）。
+
+**按模型支持的档位收敛（v0.5.x 修正）**：pi 的可用档位由
+`get_available_thinking_levels` 返回，规则是
+`reasoning=false → ["off"]`；`reasoning=true` → `off/minimal/low/medium/high`，
+且 **`xhigh` / `max` 只有在模型的 `thinkingLevelMap` 里显式声明时才存在**。
+不支持的档位会被 pi `clampThinkingLevel` 静默降级（`max → high`），RPC 还会广播
+`thinking_level_changed` 携带实际生效值。因此：
+
+- UI 的档位列表必须用 `state.thinkingLevels`（RPC 结果）渲染，不能写死 7 档；
+  只有 `["off"]` 时禁用选择器并提示"当前模型不支持调整思考档位"。
+- `applyThinkingPref` 注入记忆值前先按支持列表 clamp；`setThinking` 发送后读回
+  `get_state.thinkingLevel` 并以实际值为准写回记忆（用户看到的就是真正生效的档位）。
+- reducer 处理 `thinking_level_changed` / `model_select`，模型/档位被 pi 或扩展
+  改动时 UI 自动跟随；切模型/切会话后重新拉取可用档位。
+- 自定义模型想要 `max`，必须在 `models.json` 里给该模型加
+  `thinkingLevelMap: { "xhigh": "...", "max": "..." }`（值是该供应商认识的
+  effort/预算标识），否则 pi 不会提供这两档。实际发请求时由各 API adapter 把
+  档位映射成供应商参数（Anthropic budget tokens、OpenAI `reasoning.effort`、
+  DeepSeek/ZAI `thinking` + `reasoning_effort` 等）。
 
 ### 7.10 文件预览（xlsx / docx / pdf）
 
@@ -550,34 +582,47 @@ npm 包，照这个模式办，**不要指望 stage 脚本 vendor**（那是给 
 技能是"按需检索的领域提示词"：模型仅在相关任务上读到正文，不占常驻上下文，
 也不需要新增代码能力。frontmatter 只依赖 `name` / `description`（`config.js:readSkillMeta` 的解析约定）。
 
-### 7.11.1 计划模式（工具闸门 + 计划审批）
+### 7.11.1 协作模式（计划 / 变更前确认 / 自主 / 完全访问）
 
-**不是提示词方案。** 旧实现往用户消息前面拼 `PLAN_PREFIX` 只是"求模型别改文件"，没有强制力；
-现行实现是 `electron/plan-mode-extension.js` 生成到 `<agent>/extensions/plan-mode.ts`，用 pi 的三个
-机制做真闸门：
+对齐 ZCode 的权限模式（`plan` / `build` / `edit` / `yolo`）。**不是提示词方案**：旧实现往用户
+消息前面拼 `PLAN_PREFIX` 只是"求模型别改文件"，没有强制力。现行实现由
+`electron/plan-mode-extension.js` 生成到 `<agent>/extensions/plan-mode.ts`，按 sidecar 里的
+`mode` 做真闸门：
+
+| 模式 | 语义 | 工具闸门 |
+|---|---|---|
+| `plan` 计划模式 | 编辑前先出计划 | 只放行只读工具；`EnterPlanMode`/`ExitPlanMode` 审批后恢复进入前的模式 |
+| `ask` 变更前确认 | 改文件前先问我 | 文件编辑 / bash / 表格写入 / 未知工具都弹确认；只读与浏览器操作放行 |
+| `auto` 自主模式（默认） | 在有风险时询问 | 工作区内编辑免确认；工作区外写入与危险命令（`rm -rf`、`git reset --hard`、`sudo`…）弹确认 |
+| `full` 完全访问 | 减少确认次数 | 一律放行（`tool_call` 不拦截） |
 
 1. **工具**：注册 `EnterPlanMode` / `ExitPlanMode`。模型可主动进入只读规划；`ExitPlanMode`
    的 `plan` 参数就是用户审批时看到的完整计划正文。
-2. **`pi.on("tool_call")`**：计划模式开启时拦截所有非只读工具（`read/grep/glob/find/ls`、
-   `TodoWrite`、`ask_user_question`、`table` 的 `read` 放行；`write/edit/bash/table write/未知工具`
-   返回 `{block:true, reason}`），pi 会把它变成带原因的 tool error，模型能看懂并转向读代码。
-3. **`before_agent_start`**：开启时往 `systemPromptOptions.sections` 注入 `plan_mode` 区块
+2. **`pi.on("tool_call")`**：按模式返回 `{block:true, reason}` 或 `ctx.ui.confirm(...)`。
+   只读白名单：`read/grep/glob/find/ls`、`TodoWrite`、`ask_user_question`、`table` 的 `read`、
+   浏览器的 snapshot/screenshot/scroll/history/navigate/close。确认卡片的标题/正文区分
+   「允许执行命令 / 允许修改文件 / 允许使用工具」，拒绝后把模型引导到换模式或问用户。
+3. **`before_agent_start`**：`plan` 模式往 `systemPromptOptions.sections` 注入 `plan_mode` 区块
    （名字必须匹配 `^[a-z][a-z0-9_-]*$`，写成 "Plan mode" 会报 *Invalid system prompt section name*）。
 
-**状态**：会话级 sidecar `<sessionFile>.plan-mode.json`。桌面端 `pi:getPlanMode` /
-`pi:setPlanMode` 写同一份文件，所以 UI 开关与模型主动 `EnterPlanMode` 共用事实；墙钟轮询
-（流式中 1.5s、切会话、回合结束）把它同步到 UI。
+**状态**：会话级 sidecar `<sessionFile>.plan-mode.json`（历史文件名保留）：
+`{mode, prePlanMode?, enabled, autoApprove, chain}`。桌面端 `pi:getPlanMode` / `pi:setPlanMode` /
+`pi:setAgentMode` 写同一份文件，所以 UI 选择器与模型主动 `EnterPlanMode` 共用事实；墙钟轮询
+（流式中 1.5s、切会话、回合结束）把它同步到 UI。进入 `plan` 时记录 `prePlanMode`，退出时
+恢复（双模型链路用 `setPlanMode(true, autoApprove, chain)` 保持到 settle）。
 
 **审批**：`ExitPlanMode` 用 `ctx.ui.confirm` 弹审批。主进程把 `confirm` 从原生 message box
-改成应用内卡片（`ExtensionDialog` 的 `confirm` 分支），用 `MessageResponse` 渲染 markdown 计划，
-按钮「拒绝 / 批准并开始实施」。拒绝后再用 `ctx.ui.editor` 收一次修改意见：有意见则作为 tool
-error 回给模型并**保持计划模式**，空意见则结束本回合。
+改成应用内卡片（`ExtensionDialog` 的 `confirm` 分支），用 `MessageResponse` 渲染 markdown 计划；
+`plan` 标题显示「拒绝 / 批准并开始实施」，普通权限确认显示「拒绝 / 允许」。拒绝计划后再用
+`ctx.ui.editor` 收一次修改意见：有意见则作为 tool error 回给模型并**保持计划模式**，空意见则
+结束本回合。
 
 **文档**：批准后把最终 plan 原文写到 `<cwd>/.pi/plans/plan-<sessionId>.md`（与计划工作台同一目录，
 幂等覆盖、可在面板里打开），供实施阶段和 compact/resume 回看。
 
-> 与 ZCode 的差异：我们没有权限模式（build/edit/yolo），因此计划模式只做"只读 + 审批"；
-> 计划正文随 `ExitPlanMode` 工具输入传递，审批通过才落盘。
+> ZCode 参考：`zai-org/ZCode` 的 `docs/usage/05-permissions.md` 与
+> `docs/design/v2/permission-broker.md`（plan/build/edit/yolo 语义与 ask 审批）；我们没有独立
+> 的 permission broker，直接用扩展的 `tool_call` + `ctx.ui.confirm` 实现等价效果。
 
 
 ### 7.11.2 内置远程访问（pi-mobile）
@@ -633,13 +678,22 @@ error 回给模型并**保持计划模式**，空意见则结束本回合。
   鼠标/键盘事件、`Page.captureScreenshot`，扩展通过 `PI_DESKTOP_BROWSER_SOCK`
   命名管道调用；`browser_open` 事件会自动打开右侧面板，`browser_close` 关闭。
   **不自研浏览器/渲染协议**——CDP 是 Electron 的官方调试 API。
-- **可选外部**：`设置 → 浏览器 → 默认浏览器` 选 Chrome/Edge/Auto 时，扩展改用
+- **可选外部**：`设置 → 浏览器 → 默认浏览器` 选 Chrome/Edge 时，扩展改用
   Playwright（`playwright-core` + 系统浏览器，不下载 Chromium）启动外部窗口；
-  默认值 `builtin`。
+  默认值 `builtin`。旧版本写入的 `auto`（外部 Chrome→Edge）在读取时统一迁移到
+  `builtin`，避免升级后仍然拉起外部窗口；面板内置「放大」按钮（右侧栏临时占
+  72vw），浏览器页签默认至少 38vw 宽。
 - **工具**：`browser_navigate` / `browser_snapshot` / `browser_click` / `browser_type` /
   `browser_select` / `browser_press` / `browser_scroll` / `browser_history` /
   `browser_screenshot` / `browser_close`。snapshot 给每个可见交互元素打
   `data-pi-ref`，模型必须用返回的 selector；截图以 image content 回给模型。
+- **元素选取（用户手动）**：BrowserPanel 的准星把选择脚本注入 guest（参考 ZCode
+  `useWebElementPicker` / `webElementPickerScript`）：悬停高亮、点击返回
+  `{status:"selected", element:{selector,tag,id,text,url,title,rect}}`、Esc 返回
+  `cancelled`；脚本在 `window.__piElementPicker` 上登记 `cancel()`，宿主可随时取消
+  （再点准星 / Esc / 切页 / 卸载）。选中后显示「引用到输入框」「复制 selector」，
+  引用文本包含 URL、标题、标签、CSS selector 与文本，保留用户草稿追加在末尾。
+  **不要**只把 selector 摊在面板里——没有引用动作用户会以为"选了没用"。
 - **持久化/设置**：内置浏览器用 `persist:browser` 分区；外部模式用
   `<APP_HOME>/browser-profile`。设置在 `<AGENT_DIR>/browser-control.json`
   （enabled/channel/headless/ignoreHttps/profileDir），扩展每次调用前读取，改完
@@ -648,24 +702,44 @@ error 回给模型并**保持计划模式**，空意见则结束本回合。
   navigate/type/click/screenshot/close；`tests/browser-extension.test.mjs` 用 jiti
   加载扩展 + Playwright 无头 Chrome 测外部模式（CI 无 Chrome 自动跳过）。
 
-### 7.11.5 正文链接 token 与文件预览（v0.5.0）
+### 7.11.5 扩展可见性（v0.5.x）
 
-- **rehype linkify**（`src/lib/linkify.ts`）：在 markdown AST 的文本节点上识别
-  `https?://` 与本地绝对路径（Windows 盘符/UNC/`~/`/POSIX），跳过 `code`/`pre`/`a`，
-  生成 `<a href="pi-local://<encodeURIComponent(path)>">`。必须放在 Streamdown 的
-  `defaultRehypePlugins` **之后**（sanitize 之后再生成属性），`components.a` 用
-  `LocalLink` 渲染成 token。
-- **点击行为**：URL → `pi:openExternal`（只允许 http(s)）；本地目录 → 文件管理器
-  （`shell.openPath`）；可预览文件 → 主进程 `approvePreviewFile` + `preview_file`
-  事件，App 切到右侧文件面板。路径来自模型输出，用户点击即视为授权预览。
-- **右侧预览扩展**：`files:readImage` 返回 data URL（png/jpg/gif/webp/bmp/svg，
-  ≤25MB）给 `<img>`；`.md/.mdx` 用 `MessageResponse` 渲染（不再当纯文本）；其它
-  文本继续用 shiki CodeBlock。预览事件 seq 用 `Date.now()+Math.random()`，避免
-  同一毫秒内连续打开两张图被 `===` 去重。
-- **限制**：只 linkify 绝对路径（相对路径含义不明确）；路径含空格时只识别空格前
-  的一段；不自动打开二进制/压缩包，交系统默认程序。
+**问题**：pi 的扩展只暴露"注册了什么工具/命令"，没有"已加载扩展列表"的 RPC；
+用户装完扩展开着会话却看不到任何反馈，感觉很黑盒。
 
-### 7.11.5 正文链接 token 与文件预览（v0.5.0）
+- **健康快照**：`electron/extension-health.js` 生成 `desktop-health.ts`，在
+  `session_start` / `resources_discover` / `turn_end`（3s 节流）调用
+  `pi.getAllTools()` / `pi.getCommands()` / `pi.getActiveTools()`，把工具/命令名与
+  `sourceInfo.path` 写到 `<AGENT_DIR>/extension-health.json`。`getAllTools()` 的
+  `sourceInfo` 是 pi 官方给的来源信息，不需要猜。
+- **设置 → 扩展**（`/plugin` 本地命令直达）：显示健康快照（工具/命令数量 + 工具
+  chips + 激活状态）、目录扩展文件（按 sourceInfo 标注"已注册 N 项/未注册"）、
+  npm 包（扩展数量/禁用状态）、**运行期错误**（主进程环形记录，含后台会话）、
+  相关日志。`/plugin` 是本地命令，必须同时支持**建议列表点选**和**手打 + Enter**
+  （`App.submit` 开头统一拦截 `/new|/compact|/plan|/plugin`）。
+- **对话内归因**：工具行按 `state.extensionSources` 标注来源文件（如 `todo.ts`、
+  `browser-control.ts`）；斜杠菜单给命令标 `本地/扩展/技能/模板`；`extension_error`
+  在聊天顶部出黄色提示条（可点「查看」跳转扩展页）。状态 chip 与 widget 本来
+  就来自扩展，继续保留。
+- **后台会话错误**：`session-pool` 对未被观察的后台会话只转发 agent 状态，但
+  `extension_error` 必须继续发给主进程记账，否则设置页看不到后台扩展报错。
+- **E2E**：「扩展可见性（健康快照 + /plugin + 错误提示）」断言 grep/find/ls 与
+  todo/plan/table/browser 工具的真实 source、`/plugin` 打开扩展页、
+  `extensions:debugError` 注入的错误同时出现在扩展页和聊天提示条。
+
+**竞品做法（调研）**：
+- ZCode（`zai-org/ZCode`）：`extension-slots` 体系——composer 状态插槽
+  （`ComposerStatusSlot`）、扩展日志面板（`ExtensionLogsPane`，来源/级别过滤、
+  自动滚动）、侧栏扩展启动器、扩展权限页；CLI 提供
+  `zcode plugins list --json` / `validate`，文档明确"以加载诊断为准"而不是只看安装。
+- Claude Code：`/plugin` 打开插件管理器，`/reload-plugins` 会话内重载，
+  `/mcp` 查看 MCP 服务器/工具状态，`/doctor` 做环境诊断。
+- opencode：桌面端插件列表带开关与 "Reload"（失败后重载），侧栏显示 MCP 服务器
+  状态与工具列表。
+- 共同点：**加载诊断是事实来源**、**工具调用要能归因到来源**、**错误/日志有入口**，
+  而不是只给一个"已安装"列表。
+
+### 7.11.6 正文链接 token 与文件预览（v0.5.0）
 
 - **rehype linkify**（`src/lib/linkify.ts`）：在 markdown AST 的文本节点上识别
   `https?://` 与本地绝对路径（Windows 盘符/UNC/`~/`/POSIX），跳过 `code`/`pre`/`a`，
