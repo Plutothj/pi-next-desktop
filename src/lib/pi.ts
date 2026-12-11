@@ -48,6 +48,10 @@ export type ModelInfo = {
   contextWindow?: number;
   maxTokens?: number;
   cost?: { input: number; output: number };
+  /** pi 1.9：扩展供应商给模型的短注（如 llama.cpp 的 preset / hf cache / draft for X）。 */
+  label?: string;
+  /** pi 1.9：同类模型里的排序权重，越小越靠前；未设置按 0。 */
+  rank?: number;
 };
 
 export type ToolExec = {

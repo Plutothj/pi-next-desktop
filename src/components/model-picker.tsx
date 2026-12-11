@@ -24,6 +24,10 @@ function groupByProvider(models: ModelInfo[]): [string, ModelInfo[]][] {
     list.push(m);
     map.set(m.provider, list);
   }
+  // pi 1.9 的 rank：同类模型的排序权重（llama.cpp 用它把缓存副本排在 preset 之后）
+  for (const list of map.values()) {
+    list.sort((a, b) => (a.rank ?? 0) - (b.rank ?? 0) || a.name.localeCompare(b.name));
+  }
   return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 }
 
@@ -66,9 +70,14 @@ export function ModelPicker({
                       onSelect(m);
                       setOpen(false);
                     }}
-                    value={`${m.provider} ${m.name} ${m.id}`}
+                    value={`${m.provider} ${m.name} ${m.id} ${m.label ?? ""}`}
                   >
                     <span className="min-w-0 flex-1 truncate text-xs">{m.name}</span>
+                    {m.label ? (
+                      <Badge className="text-[10px]" variant="secondary">
+                        {m.label}
+                      </Badge>
+                    ) : null}
                     {m.reasoning ? (
                       <Badge className="text-[10px]" variant="outline">
                         reasoning

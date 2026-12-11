@@ -293,7 +293,6 @@ const SECTIONS: SSection[] = [
         type: "number",
       },
       { key: "collapseChangelog", label: "更新后精简 changelog", type: "bool" },
-      { key: "enableInstallTelemetry", label: "安装遥测", type: "bool" },
       { key: "enableAnalytics", label: "使用分析", type: "bool" },
       { key: "warnings.anthropicExtraUsage", label: "Anthropic 额外用量警告", type: "bool" },
     ],
@@ -301,10 +300,13 @@ const SECTIONS: SSection[] = [
   {
     id: "appearance",
     title: "外观",
-    hint: "桌面端自己渲染消息，这些开关影响传给模型与界面的内容。",
+    hint: "桌面端自己渲染消息，这些开关影响传给模型与界面的内容；notices.* 只作用于 pi 终端 TUI。",
     fields: [
       { key: "hideThinkingBlock", label: "隐藏思考块", type: "bool" },
-      { key: "showCacheMissNotices", label: "显示缓存未命中提示", type: "bool" },
+      { key: "notices.cacheMisses", label: "缓存未命中提示", type: "bool" },
+      { key: "notices.cacheWarming", label: "缓存预热费用提示", type: "bool" },
+      { key: "notices.compactionCosts", label: "压缩/分支摘要费用提示", type: "bool" },
+      { key: "notices.reasoningDrops", label: "推理项被丢弃提示", type: "bool" },
       { key: "images.autoResize", label: "图片自动缩放到 2000px 内", type: "bool" },
       { key: "images.blockImages", label: "禁止向模型发送图片", type: "bool" },
     ],
@@ -327,7 +329,12 @@ const SECTIONS: SSection[] = [
         type: "enum",
         options: ["on", "only"],
       },
-      { key: "codemode.inlineBudget", label: "codemode 声明预算 (tokens)", type: "number" },
+      {
+        key: "codemode.inlineBudget",
+        label: "codemode 声明预算 (tokens)",
+        hint: "pi 1.9 默认 0：不把工具声明内联进提示，模型用 api() 查询；调大可直接展示常用工具签名。",
+        type: "number",
+      },
     ],
   },
   {
