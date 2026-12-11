@@ -104,7 +104,13 @@ function locateBundle() {
     const bundle = path.join(modules, PI_PACKAGE, "dist", "bundle");
     const jiti = path.join(modules, "jiti");
     if (fs.existsSync(path.join(bundle, "cli.js"))) {
-      return { version, bundle, modules, jiti: fs.existsSync(jiti) ? jiti : null };
+      return {
+        version,
+        bundle,
+        modules,
+        jiti: fs.existsSync(jiti) ? jiti : null,
+        pkg: path.join(modules, PI_PACKAGE, "package.json"),
+      };
     }
   } catch {
     // fall through to npm
@@ -127,6 +133,7 @@ function locateBundle() {
     bundle: path.join(pkgDir, "dist", "bundle"),
     modules,
     jiti: fs.existsSync(path.join(modules, "jiti")) ? path.join(modules, "jiti") : null,
+    pkg: path.join(pkgDir, "package.json"),
   };
 }
 
@@ -141,6 +148,10 @@ try {
 
 fs.rmSync(out, { recursive: true, force: true });
 fs.cpSync(staged.bundle, out, { recursive: true });
+// pi 的版本按最近一层 package.json 解析：bundle 单独放进 runtime/ 会一路找到
+// 桌面端自己的 package.json（诊断里 pi 版本变成 0.5.x）。带上真正的
+// package.json 让 `pi --version` 自报 1.x，也顺手固定了 ESM 类型。
+fs.copyFileSync(staged.pkg, path.join(out, "package.json"));
 
 for (const must of ["cli.js", "cli-runtime.js", "chunks"]) {
   if (!fs.existsSync(path.join(out, must))) throw new Error(`staged runtime 缺少 ${must}`);

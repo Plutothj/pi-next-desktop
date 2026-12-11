@@ -87,7 +87,7 @@ src/
     ui/  ai-elements/   shadcn/ui 与 Vercel AI Elements
 
 docs/DEVELOPMENT.md  本文档
-scripts/stage-runtime.mjs  打包前把 pi 的 bundle 复制到 runtime/
+scripts/stage-runtime.mjs  打包前把 pi 的 bundle（含 package.json，供 pi 自报版本）复制到 runtime/
 runtime/             pi 运行时（gitignore，由 stage 脚本生成）
 ```
 
